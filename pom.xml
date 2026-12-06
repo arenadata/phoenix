@@ -25,7 +25,7 @@
   </parent>
   <groupId>org.apache.phoenix</groupId>
   <artifactId>phoenix</artifactId>
-  <version>5.3.0.1-4.3.0-0</version>
+  <version>5.3.0.2-4.5.0-0</version>
   <packaging>pom</packaging>
   <name>Apache Phoenix</name>
   <description>A SQL layer over HBase</description>
@@ -82,7 +82,7 @@
     <!-- Hadoop and Hbase-thirdparty version -->
     <!-- These are expected to be overridden to conform to cluster versions
     along with hbase.version (defined in profiles) -->
-    <hadoop.version>3.4.3.1-4.3.0-0</hadoop.version>
+    <hadoop.version>3.4.3.3-4.5.0-1</hadoop.version>
 
     <phoenix.thirdparty.version>2.2.0</phoenix.thirdparty.version>
     <hbase.suffix>hbase-${hbase.profile}</hbase.suffix>
@@ -95,7 +95,7 @@
     <hbase-2.5.runtime.version>2.5.13-hadoop3</hbase-2.5.runtime.version>
     <hbase-2.6.0.runtime.version>2.6.1-hadoop3</hbase-2.6.0.runtime.version>
     <hbase-2.6.3.runtime.version>2.6.3-hadoop3</hbase-2.6.3.runtime.version>
-    <hbase-2.6.runtime.version>2.6.5.1-4.3.0-0</hbase-2.6.runtime.version>
+    <hbase-2.6.runtime.version>2.6.5.3-4.5.0-1</hbase-2.6.runtime.version>
 
     <compileSource>1.8</compileSource>
     <maven.compiler.source>${compileSource}</maven.compiler.source>
@@ -138,8 +138,8 @@
     <stream.version>2.9.5</stream.version>
     <icu4j.version>72.1</icu4j.version>
     <guice.version>5.1.0</guice.version>
-    <zookeeper.version>3.9.5.1-4.3.0-0</zookeeper.version>
-    <curator.version>5.9.0.1-4.3.0-0</curator.version>
+    <zookeeper.version>3.9.5.3-4.5.0-2</zookeeper.version>
+    <curator.version>5.9.0.3-4.5.0-2</curator.version>
     <jcodings.version>1.0.55</jcodings.version>
     <jetty.version>9.4.58.v20250814</jetty.version>
     <javax.servlet-api.version>3.1.0</javax.servlet-api.version>
@@ -175,7 +175,7 @@
     <maven-bundle-plugin.version>5.1.9</maven-bundle-plugin.version>
     <exec-maven-plugin.version>3.1.1</exec-maven-plugin.version>
     <maven-checkstyle-plugin.version>3.3.0</maven-checkstyle-plugin.version>
-    <maven-shade-plugin.version>3.6.0</maven-shade-plugin.version>
+    <maven-shade-plugin.version>3.6.1</maven-shade-plugin.version>
     <!-- This overrides the property in the ASF parent project-->
     <version.maven-site-plugin>3.21.0</version.maven-site-plugin>
     <spotless.version>2.30.0</spotless.version>
@@ -2223,6 +2223,7 @@
         <hbase.profile>2.6</hbase.profile>
         <hbase.compat.version>2.6.4</hbase.compat.version>
         <hbase.version>${hbase-2.6.runtime.version}</hbase.version>
+        <hbase-thirdparty.excludeonly.version>4.1.14.2-4.5.0-0</hbase-thirdparty.excludeonly.version>
       </properties>
     </profile>
     <profile>
