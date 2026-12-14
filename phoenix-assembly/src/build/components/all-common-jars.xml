@@ -63,5 +63,13 @@
         <include>phoenix-pherf.jar</include>
       </includes>
     </fileSet>
+    <fileSet>
+      <directory>${project.basedir}/../phoenix-backup/target</directory>
+      <outputDirectory>/</outputDirectory>
+      <includes>
+        <include>phoenix-backup-${project.version}.jar</include>
+        <include>phoenix-backup.jar</include>
+      </includes>
+    </fileSet>
   </fileSets>
 </component>
