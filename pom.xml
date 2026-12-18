@@ -25,7 +25,7 @@
   </parent>
   <groupId>org.apache.phoenix</groupId>
   <artifactId>phoenix</artifactId>
-  <version>5.3.0.2-4.5.0-0</version>
+  <version>5.3.0.3-4.6.0-0-SNAPSHOT</version>
   <packaging>pom</packaging>
   <name>Apache Phoenix</name>
   <description>A SQL layer over HBase</description>
@@ -82,9 +82,10 @@
     <!-- Hadoop and Hbase-thirdparty version -->
     <!-- These are expected to be overridden to conform to cluster versions
     along with hbase.version (defined in profiles) -->
-    <hadoop.version>3.4.3.3-4.5.0-1</hadoop.version>
+    <hadoop.version>3.4.3.4-4.6.0-0-SNAPSHOT</hadoop.version>
 
     <phoenix.thirdparty.version>2.2.0</phoenix.thirdparty.version>
+    <phoenix.shaded.guava.version>2.2.0.1-4.6.0-0-SNAPSHOT</phoenix.shaded.guava.version>
     <hbase.suffix>hbase-${hbase.profile}</hbase.suffix>
 
     <!-- This is used by the release script only -->
@@ -95,7 +96,7 @@
     <hbase-2.5.runtime.version>2.5.13-hadoop3</hbase-2.5.runtime.version>
     <hbase-2.6.0.runtime.version>2.6.1-hadoop3</hbase-2.6.0.runtime.version>
     <hbase-2.6.3.runtime.version>2.6.3-hadoop3</hbase-2.6.3.runtime.version>
-    <hbase-2.6.runtime.version>2.6.5.3-4.5.0-1</hbase-2.6.runtime.version>
+    <hbase-2.6.runtime.version>2.6.5.4-4.6.0-0-SNAPSHOT</hbase-2.6.runtime.version>
 
     <compileSource>1.8</compileSource>
     <maven.compiler.source>${compileSource}</maven.compiler.source>
@@ -110,8 +111,9 @@
     <shadeSources>true</shadeSources>
 
     <!-- Dependency versions -->
-    <jackson-bom.version>2.18.6</jackson-bom.version>
-    <netty-bom.version>4.1.131.Final</netty-bom.version>
+    <jackson-bom.version>2.18.11</jackson-bom.version>
+    <netty-bom.version>4.1.139.Final</netty-bom.version>
+    <tomcat.jasper.version>9.0.125</tomcat.jasper.version>
     <antlr.version>3.5.2</antlr.version>
     <!-- Only used for tests with HBase 2.1-2.4 -->
     <reload4j.version>1.2.19</reload4j.version>
@@ -138,8 +140,8 @@
     <stream.version>2.9.5</stream.version>
     <icu4j.version>72.1</icu4j.version>
     <guice.version>5.1.0</guice.version>
-    <zookeeper.version>3.9.5.3-4.5.0-2</zookeeper.version>
-    <curator.version>5.9.0.3-4.5.0-2</curator.version>
+    <zookeeper.version>3.9.5.4-4.6.0-0-SNAPSHOT</zookeeper.version>
+    <curator.version>5.9.0.3-4.5.0-3</curator.version>
     <jcodings.version>1.0.55</jcodings.version>
     <jetty.version>9.4.58.v20250814</jetty.version>
     <javax.servlet-api.version>3.1.0</javax.servlet-api.version>
@@ -245,6 +247,22 @@
 
   <dependencyManagement>
     <dependencies>
+      <!-- HBase brings Jasper into the embedded client. -->
+      <dependency>
+        <groupId>org.apache.tomcat</groupId>
+        <artifactId>tomcat-jasper</artifactId>
+        <version>${tomcat.jasper.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>org.apache.tomcat</groupId>
+        <artifactId>tomcat-util-scan</artifactId>
+        <version>${tomcat.jasper.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>org.apache.tomcat</groupId>
+        <artifactId>tomcat-util</artifactId>
+        <version>${tomcat.jasper.version}</version>
+      </dependency>
       <!-- Intra-project dependencies -->
       <dependency>
         <groupId>org.apache.phoenix</groupId>
@@ -394,7 +412,7 @@
       <dependency>
         <groupId>org.apache.phoenix.thirdparty</groupId>
         <artifactId>phoenix-shaded-guava</artifactId>
-        <version>${phoenix.thirdparty.version}</version>
+        <version>${phoenix.shaded.guava.version}</version>
       </dependency>
       <dependency>
         <groupId>org.apache.phoenix</groupId>
