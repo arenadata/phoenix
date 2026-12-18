@@ -58,6 +58,10 @@
     </dependency>
     <dependency>
       <groupId>org.apache.phoenix</groupId>
+      <artifactId>phoenix-backup</artifactId>
+    </dependency>
+    <dependency>
+      <groupId>org.apache.phoenix</groupId>
       <artifactId>phoenix-tracing-webapp</artifactId>
     </dependency>
     <dependency>
@@ -171,6 +175,22 @@
                 <argument>-fnsv</argument>
                 <argument>phoenix-pherf-${project.version}.jar</argument>
                 <argument>phoenix-pherf.jar</argument>
+              </arguments>
+            </configuration>
+          </execution>
+          <execution>
+            <id>backup without version</id>
+            <goals>
+              <goal>exec</goal>
+            </goals>
+            <phase>compile</phase>
+            <configuration>
+              <executable>ln</executable>
+              <workingDirectory>${project.basedir}/../phoenix-backup/target</workingDirectory>
+              <arguments>
+                <argument>-fnsv</argument>
+                <argument>phoenix-backup-${project.version}.jar</argument>
+                <argument>phoenix-backup.jar</argument>
               </arguments>
             </configuration>
           </execution>
