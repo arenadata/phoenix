@@ -54,8 +54,23 @@ public class CatalogRows {
       .readVersions(1);
   }
 
+  public static List<Cell> cellsOf(List<Cell> cells, ObjectRef ref) {
+    Scan range = objectScan(ref);
+    List<Cell> result = new ArrayList<>();
+    for (Cell cell : cells) {
+      byte[] row = CellUtil.cloneRow(cell);
+      boolean isInRange = Bytes.compareTo(row, range.getStartRow()) >= 0
+        && Bytes.compareTo(row, range.getStopRow()) < 0;
+      if (isInRange) {
+        result.add(cell);
+      }
+    }
+    return result;
+  }
+
   public static long catalogVersion(PhoenixConnection connection) throws SQLException {
-    return connection.getTableNoCache(PhoenixDatabaseMetaData.SYSTEM_CATALOG_NAME).getTimeStamp();
+    return TableLookup.requireNoCache(connection, PhoenixDatabaseMetaData.SYSTEM_CATALOG_NAME)
+      .getTimeStamp();
   }
 
   public static List<Cell> scanAll(ResultScanner scanner) throws IOException {

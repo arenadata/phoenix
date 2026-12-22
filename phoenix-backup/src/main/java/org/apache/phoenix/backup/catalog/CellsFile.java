@@ -65,9 +65,9 @@ public class CellsFile {
   private static final byte[] MAGIC = Bytes.toBytes("PHXCELLS");
   private static final int MAX_CELL_BYTES = 64 << 20;
 
-  public static final class Content {
-    public final String sourceTable;
-    public final List<Cell> cells;
+  static final class Content {
+    final String sourceTable;
+    final List<Cell> cells;
 
     Content(String sourceTable, List<Cell> cells) {
       this.sourceTable = sourceTable;

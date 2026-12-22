@@ -36,6 +36,7 @@ public class BackupLayoutTest {
     assertEquals(dir + "/metadata/system-catalog.cells.pb", layout.catalogCells().toString());
     assertEquals(dir + "/metadata/schema.sql", layout.schemaSql().toString());
     assertEquals(dir + "/data", layout.dataDir().toString());
+    assertEquals(dir + "/journal/op-1.json", layout.journal("op-1").toString());
   }
 
   @Test

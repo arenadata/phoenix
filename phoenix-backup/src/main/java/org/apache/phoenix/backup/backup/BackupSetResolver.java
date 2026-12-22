@@ -20,9 +20,11 @@ package org.apache.phoenix.backup.backup;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
+import org.apache.phoenix.backup.catalog.TableLookup;
 import org.apache.phoenix.backup.error.BackupErrorCode;
 import org.apache.phoenix.backup.error.BackupException;
 import org.apache.phoenix.backup.model.BackupObject;
@@ -57,12 +59,25 @@ public class BackupSetResolver {
     List<String> warnings = new ArrayList<>();
     for (String name : names) {
       PTable table = load(name);
-      BackupPreconditions.checkRoot(table);
+      UnsupportedObjects.checkTable(table);
+      BackupPreconditions.checkTable(table);
       checkNoActiveTransform(table);
+      // local indexes share one HBase table
+      Set<Long> localIndexIds = new HashSet<>();
       List<PTable> indexes = new ArrayList<>(table.getIndexes());
       indexes.sort(Comparator.comparing(i -> i.getName().getString()));
       for (PTable index : indexes) {
+        UnsupportedObjects.checkIndex(index);
         BackupPreconditions.checkIndex(index);
+        checkNoActiveTransform(index);
+        if (index.getParentName() == null || !name.equals(index.getParentName().getString())) {
+          throw BackupException.preconditionError(name,
+            "index " + index.getName() + " has an inconsistent parent", "check the catalog");
+        }
+        if (index.getViewIndexId() != null && !localIndexIds.add(index.getViewIndexId())) {
+          throw BackupException.preconditionError(name,
+            "duplicate local index ID " + index.getViewIndexId(), "check the catalog");
+        }
       }
       BackupObject root = toObject(table, objects.size() + 1, ObjectKind.TABLE, null);
       objects.add(root);
@@ -76,7 +91,7 @@ public class BackupSetResolver {
 
   private PTable load(String name) throws BackupException, SQLException {
     try {
-      return connection.getTableNoCache(name);
+      return TableLookup.requireNoCache(connection, name);
     } catch (TableNotFoundException e) {
       throw new BackupException(BackupErrorCode.PRECONDITION_FAILED, name, "table not found",
         "check the name, quote case-sensitive names, e.g. \"Schema\".\"Table\"", e);
@@ -85,7 +100,7 @@ public class BackupSetResolver {
 
   private void checkNoActiveTransform(PTable table) throws BackupException, SQLException {
     SystemTransformRecord record = TransformClient.getTransformRecord(table.getSchemaName(),
-      table.getTableName(), null, table.getTenantId(), connection);
+      table.getTableName(), table.getParentTableName(), table.getTenantId(), connection);
     if (
       record != null && !PTable.TaskStatus.COMPLETED.toString().equals(record.getTransformStatus())
     ) {

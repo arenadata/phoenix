@@ -109,6 +109,24 @@ public class CatalogRowRewriterTest {
   }
 
   @Test
+  public void testRestoreTagsAreNotCloned() {
+    List<Cell> cells = new ArrayList<>(tableCells());
+    byte[] header = ObjectRef.of(null, "SALES", "ORDERS").catalogKey();
+    for (String tag : Arrays.asList("_PHOENIX_RESTORE_ID", "_PHOENIX_RESTORE_ORIGIN")) {
+      cells.add(new KeyValue(header, Bytes.toBytes("0"), Bytes.toBytes(tag), X));
+    }
+
+    for (Mutation row : CatalogRowRewriter.rewrite(cells, nameMapper)) {
+      for (List<Cell> family : row.getFamilyCellMap().values()) {
+        for (Cell cell : family) {
+          String qualifier = Bytes.toString(CellUtil.cloneQualifier(cell));
+          assertFalse(qualifier, qualifier.startsWith("_PHOENIX_RESTORE"));
+        }
+      }
+    }
+  }
+
+  @Test
   public void testIndexLinkRowNamesTheTargetIndex() {
     List<Mutation> rows = CatalogRowRewriter.rewrite(tableCells(), nameMapper);
     assertNotNull(row(rows, key("SALES_NEW", "ORDERS_COPY", "", "ORDERS_COPY_ORDERS_IDX_G")));

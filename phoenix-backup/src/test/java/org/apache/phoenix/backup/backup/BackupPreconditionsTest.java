@@ -37,41 +37,16 @@ import org.junit.Test;
 public class BackupPreconditionsTest {
 
   @Test
-  public void testSystemTableRefused() {
-    assertRootRefused(table("SYSTEM.CATALOG", PTableType.SYSTEM),
-      BackupErrorCode.UNSUPPORTED_OBJECT);
-  }
-
-  @Test
-  public void testViewRefused() {
-    assertRootRefused(table("SALES.ORDERS_VIEW", PTableType.VIEW),
-      BackupErrorCode.UNSUPPORTED_OBJECT);
-  }
-
-  @Test
-  public void testIndexAsRootRefused() {
-    assertRootRefused(table("SALES.ORDERS_IDX", PTableType.INDEX),
-      BackupErrorCode.UNSUPPORTED_OBJECT);
-  }
-
-  @Test
-  public void testTransactionalRefused() {
-    PTable t = table("SALES.ORDERS", PTableType.TABLE);
-    when(t.isTransactional()).thenReturn(true);
-    assertRootRefused(t, BackupErrorCode.UNSUPPORTED_OBJECT);
-  }
-
-  @Test
   public void testTransformInProgressRefused() {
     PTable t = table("SALES.ORDERS", PTableType.TABLE);
     PTable newTable = table("SALES.ORDERS_1", PTableType.TABLE);
     when(t.getTransformingNewTable()).thenReturn(newTable);
-    assertRootRefused(t, BackupErrorCode.PRECONDITION_FAILED);
+    assertTableRefused(t, BackupErrorCode.PRECONDITION_FAILED);
   }
 
   @Test
   public void testPlainTableAccepted() throws BackupException {
-    BackupPreconditions.checkRoot(table("SALES.ORDERS", PTableType.TABLE));
+    BackupPreconditions.checkTable(table("SALES.ORDERS", PTableType.TABLE));
   }
 
   @Test
@@ -109,13 +84,11 @@ public class BackupPreconditionsTest {
     when(t.getTTLExpression()).thenReturn(null);
     assertNull(BackupPreconditions.ttlWarning(t));
     when(t.getTTLExpression()).thenReturn(new LiteralTTLExpression(86400));
-    assertEquals(
-      "SALES.ORDERS has TTL: restored rows older than the TTL are removed at the next major"
-        + " compaction",
+    assertEquals("SALES.ORDERS has TTL: restored rows older than the TTL will not be visible",
       BackupPreconditions.ttlWarning(t));
   }
 
-  private static PTable table(String fullName, PTableType type) {
+  static PTable table(String fullName, PTableType type) {
     PTable t = mock(PTable.class);
     when(t.getName()).thenReturn(PNameFactory.newName(fullName));
     when(t.getTableName())
@@ -124,15 +97,17 @@ public class BackupPreconditionsTest {
     return t;
   }
 
-  private static PTable index(String fullName, PIndexState state) {
+  static PTable index(String fullName, PIndexState state) {
     PTable index = table(fullName, PTableType.INDEX);
+    when(index.getIndexType()).thenReturn(PTable.IndexType.GLOBAL);
+    when(index.getViewIndexId()).thenReturn(null);
     when(index.getIndexState()).thenReturn(state);
     return index;
   }
 
-  private static void assertRootRefused(PTable t, BackupErrorCode code) {
+  private static void assertTableRefused(PTable t, BackupErrorCode code) {
     BackupException e = assertThrows("accepted " + t.getName(), BackupException.class,
-      () -> BackupPreconditions.checkRoot(t));
+      () -> BackupPreconditions.checkTable(t));
     assertRefusal(e, code, t);
   }
 
@@ -143,7 +118,7 @@ public class BackupPreconditionsTest {
     return e;
   }
 
-  private static void assertRefusal(BackupException e, BackupErrorCode code, PTable pTable) {
+  static void assertRefusal(BackupException e, BackupErrorCode code, PTable pTable) {
     assertEquals(e.getMessage(), code, e.getCode());
     assertEquals(pTable.getName().getString(), e.getObjectName());
     assertNotNull("no next step: " + e.getMessage(), e.getNextStep());

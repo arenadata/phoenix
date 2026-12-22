@@ -56,12 +56,11 @@ class VerifyCommand extends BaseCommand {
     PhoenixConnection conn = connect(conf);
     try {
       report = new TableVerifier(conn, conf).verify(table);
+      report.enable(VerifyReport.Setting.REQUIRE_ALL_INDEXES);
     } finally {
       closeQuietly(conn);
     }
-    for (String warning : report.warnings()) {
-      out.progress("Warning: " + warning);
-    }
+    printWarnings(report.warnings(), out);
     Map<String, Object> json = new LinkedHashMap<>();
     json.put("table", report.getTable());
     json.put("passed", report.passed());
@@ -71,7 +70,9 @@ class VerifyCommand extends BaseCommand {
     if (!report.passed()) {
       return out.error(new BackupException(BackupErrorCode.VERIFICATION_FAILED, report.getTable(),
         String.join("; ", report.errors()),
-        "rebuild a global index that doesn't match with IndexTool, then verify again"), json);
+        "rebuild a global index with IndexTool, drop and recreate a local index, then verify"
+          + " again"),
+        json);
     }
     out.result(json, "Table " + report.getTable() + " passed verification: "
       + report.getPhoenixRowCount() + " rows, " + report.getIndexes().size() + " indexes");

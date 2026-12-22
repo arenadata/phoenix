@@ -24,17 +24,20 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
+import javax.annotation.Nullable;
 import org.apache.hadoop.hbase.TableName;
 import org.apache.hadoop.hbase.TableNotFoundException;
 import org.apache.hadoop.hbase.client.Admin;
 import org.apache.hadoop.hbase.client.RegionReplicaUtil;
 import org.apache.hadoop.hbase.client.SnapshotDescription;
 import org.apache.hadoop.hbase.client.SnapshotType;
+import org.apache.hadoop.hbase.client.TableDescriptor;
 import org.apache.hadoop.hbase.security.AccessDeniedException;
 import org.apache.hadoop.hbase.snapshot.SnapshotDoesNotExistException;
 import org.apache.phoenix.backup.error.BackupErrorCode;
@@ -52,8 +55,8 @@ public class SnapshotManager {
   private static final Logger LOG = LoggerFactory.getLogger(SnapshotManager.class);
 
   /**
-   * A backup snapshots must not expire. HBase gives a snapshot without TTL the cluster
-   * default (hbase.master.snapshot.ttl), so set one: 1000 years
+   * A backup snapshots must not expire. HBase gives a snapshot without TTL the cluster default
+   * (hbase.master.snapshot.ttl), so set one: 1000 years
    */
   private static final long TTL_SECONDS = TimeUnit.DAYS.toSeconds(365L * 1000);
 
@@ -72,8 +75,9 @@ public class SnapshotManager {
   public void setAfterSnapshotHook(Consumer<String> hook) {
     this.afterSnapshotHook = hook;
   }
+
   /**
-   * Takes {@link SnapshotType#FLUSH} snapshot of each table in the given order.
+   * Takes a snapshot of each table in the given order, flushing it first if it writable.
    * @param physicalTables HBase table names
    * @return one entry per table in the same order
    * @throws BackupException naming the table that failed, after the snapshots this call took are
@@ -91,7 +95,7 @@ public class SnapshotManager {
       requested.add(name);
       try {
         TableName table = TableName.valueOf(pTable);
-        admin.snapshot(new SnapshotDescription(name, table, SnapshotType.FLUSH, null, -1, -1,
+        admin.snapshot(new SnapshotDescription(name, table, snapshotType(table), null, -1, -1,
           Collections.singletonMap("TTL", TTL_SECONDS)));
         // An earlier delete of this name may have failed on our side but still gone through on
         // the master, so the name was free and is reused here. It now holds this backup's own
@@ -100,12 +104,26 @@ public class SnapshotManager {
         entries.add(toEntry(pTable, name, table));
         LOG.info("Took snapshot {} of {}", name, pTable);
         afterSnapshotHook.accept(pTable);
-      } catch (IOException | RuntimeException e) {
+      } catch (BackupException e) {
         deleteQuietly(requested);
-        throw failure(pTable, e);
+        throw e;
+      } catch (Throwable t) {
+        deleteQuietly(requested);
+        throw failure(pTable, t);
       }
     }
     return entries;
+  }
+
+  /**
+   * HBase can't flush a read-only table: it would retry the snapshot forever and block every other
+   * change of the table. Nothing is lost without the flush, because HBase flushes table when it
+   * becomes read-only.
+   */
+  private SnapshotType snapshotType(TableName table) throws IOException, BackupException {
+    TableDescriptor descriptor = admin.getDescriptor(table);
+    BackupPreconditions.checkNotBeingRestored(descriptor);
+    return descriptor.isReadOnly() ? SnapshotType.SKIPFLUSH : SnapshotType.FLUSH;
   }
 
   public void deleteAllOf(String backupId) {
@@ -133,6 +151,13 @@ public class SnapshotManager {
       }
     }
     return notDeleted;
+  }
+
+  /** Returns null if there is no such snapshot */
+  @Nullable
+  public static SnapshotDescription find(Admin admin, String name) throws IOException {
+    return admin.listSnapshots(Pattern.compile(Pattern.quote(name))).stream().findFirst()
+      .orElse(null);
   }
 
   public List<String> getLeftBehind() {
@@ -183,10 +208,9 @@ public class SnapshotManager {
   }
 
   private long creationTime(String name) throws IOException {
-    return admin.listSnapshots(Pattern.compile(Pattern.quote(name))).stream()
-      .filter(sd -> sd.getName().equals(name)).findAny().map(SnapshotDescription::getCreationTime)
-      .orElseThrow(
-        () -> new RuntimeException("snapshot " + name + " is not listed after it was taken"));
+    return Objects
+      .requireNonNull(find(admin, name), "snapshot " + name + " is not listed after it was taken")
+      .getCreationTime();
   }
 
   private int countRegions(TableName table) throws IOException {
@@ -194,25 +218,26 @@ public class SnapshotManager {
       .filter(region -> RegionReplicaUtil.isDefaultReplica(region) && !region.isSplit()).count();
   }
 
-  private static BackupException failure(String pTable, Exception e) {
-    if (e instanceof TableNotFoundException) {
-      return new BackupException(BackupErrorCode.PRECONDITION_FAILED, pTable,
-        "the HBase table does not exist", "check that the table was not dropped, then retry", e);
+  private static BackupException failure(String pTable, Throwable t) {
+    if (t instanceof TableNotFoundException) {
+      return BackupPreconditions.missingTableError(pTable, t);
     }
-    if (e instanceof AccessDeniedException) {
-      return BackupException.permissionDenied(pTable, "not allowed to snapshot the table", e,
+    if (t instanceof AccessDeniedException) {
+      return BackupException.permissionDenied(pTable, "not allowed to snapshot the table", t,
         "grant the backup user ADMIN permission on the table, then retry");
     }
     return new BackupException(BackupErrorCode.INTERNAL, pTable,
-      "snapshot failed: " + e.getMessage(), "check the HBase master log, then retry", e);
+      "snapshot failed: " + BackupException.messageOf(t), "check the HBase master log, then retry",
+      t);
   }
 
   public static BackupException expiredError(String snapshotName, long ttlSeconds,
-      long creationTime) {
+    long creationTime) {
     return new BackupException(BackupErrorCode.BACKUP_CORRUPT, snapshotName,
-        "snapshot " + snapshotName + " expired at " + Instant.ofEpochMilli(
-            creationTime + TimeUnit.SECONDS.toMillis(ttlSeconds))
-            + ": it was taken with the cluster snapshot TTL of " + ttlSeconds
-            + " seconds, and HBase won't restore an expired snapshot", "use another backup");
+      "snapshot " + snapshotName + " expired at "
+        + Instant.ofEpochMilli(creationTime + TimeUnit.SECONDS.toMillis(ttlSeconds))
+        + ": it was taken with the cluster snapshot TTL of " + ttlSeconds
+        + " seconds, and HBase won't restore an expired snapshot",
+      "use another backup");
   }
 }

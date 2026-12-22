@@ -30,7 +30,6 @@ import org.apache.hadoop.fs.Path;
 import org.apache.hadoop.hbase.Cell;
 import org.apache.phoenix.backup.catalog.CellsFile;
 import org.apache.phoenix.backup.catalog.format.CatalogCellFormat;
-import org.apache.phoenix.backup.error.BackupErrorCode;
 import org.apache.phoenix.backup.error.BackupException;
 import org.apache.phoenix.backup.model.BackupObject;
 import org.apache.phoenix.backup.model.BackupOptions;
@@ -39,6 +38,7 @@ import org.apache.phoenix.backup.model.Manifest;
 import org.apache.phoenix.backup.model.ManifestIO;
 import org.apache.phoenix.backup.model.PhysicalTableEntry;
 import org.apache.phoenix.backup.model.SourceInfo;
+import org.apache.phoenix.backup.storage.BackupIds;
 import org.apache.phoenix.backup.storage.BackupLayout;
 import org.apache.phoenix.backup.storage.BackupScanner;
 
@@ -72,13 +72,8 @@ class DescribeCommand extends BaseCommand {
   int execute(CommandLine cmd, Configuration conf, Output out) throws Exception {
     String id = cmd.getOptionValue(BACKUP);
     Path root = new Path(root(cmd, conf));
-    BackupLayout layout;
-    try {
-      layout = new BackupLayout(root, id);
-    } catch (IllegalArgumentException e) {
-      throw new BackupException(BackupErrorCode.USAGE, null, e.getMessage(),
-        "give a backup ID as 'list' shows it", e);
-    }
+    BackupIds.validateBackupId(id);
+    BackupLayout layout = new BackupLayout(root, id);
 
     FileSystem fs = root.getFileSystem(conf);
     Manifest manifest = ManifestIO.read(fs, layout.manifest());

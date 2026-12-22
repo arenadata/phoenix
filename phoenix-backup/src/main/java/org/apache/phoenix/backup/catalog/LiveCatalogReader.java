@@ -21,10 +21,12 @@ import java.io.IOException;
 import java.util.List;
 import org.apache.hadoop.hbase.Cell;
 import org.apache.hadoop.hbase.TableName;
+import org.apache.hadoop.hbase.client.Admin;
 import org.apache.hadoop.hbase.client.Connection;
 import org.apache.hadoop.hbase.client.ResultScanner;
 import org.apache.hadoop.hbase.client.Table;
 import org.apache.phoenix.backup.model.ObjectRef;
+import org.apache.phoenix.jdbc.PhoenixConnection;
 
 public class LiveCatalogReader implements CatalogReader {
 
@@ -34,6 +36,11 @@ public class LiveCatalogReader implements CatalogReader {
   public LiveCatalogReader(Connection connection, TableName catalogTable) {
     this.connection = connection;
     this.catalogTable = catalogTable;
+  }
+
+  public LiveCatalogReader(PhoenixConnection connection, Admin admin) {
+    this(admin.getConnection(),
+      TableLookup.systemCatalog(connection.getQueryServices().getConfiguration()));
   }
 
   @Override

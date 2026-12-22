@@ -18,6 +18,8 @@
 package org.apache.phoenix.backup.storage;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertThrows;
+import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertTrue;
 
 import java.time.Instant;
@@ -29,6 +31,9 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.Set;
+import java.util.UUID;
+import org.apache.phoenix.backup.error.BackupErrorCode;
+import org.apache.phoenix.backup.error.BackupException;
 import org.junit.Test;
 
 public class BackupIdsTest {
@@ -68,6 +73,15 @@ public class BackupIdsTest {
   }
 
   @Test
+  public void testRestoresWithTheSameOperationIdHaveOtherNames() {
+    String operation = "op-20261217T101500Z-0b1c";
+    assertEquals("safety-op-20261217T101500Z-0b1c-6f1d2c3b", BackupIds.safetyBackupId(
+      BackupIds.uniqueOperationId(operation, "6f1d2c3b-8a4e-4c1f-9d57-0e2b7a6c5d41")));
+    assertNotEquals(BackupIds.uniqueOperationId(operation, UUID.randomUUID().toString()),
+      BackupIds.uniqueOperationId(operation, UUID.randomUUID().toString()));
+  }
+
+  @Test
   public void testImportedSnapshotNameIsUniqueToTheClone() {
     assertEquals("phx_bkp_20261210T153012Z-7f3a_SALES.ORDERS_op-20261217T101500Z-0b1c",
       BackupIds.importedSnapshotName("phx_bkp_20261210T153012Z-7f3a_SALES.ORDERS",
@@ -83,5 +97,26 @@ public class BackupIdsTest {
     assertEquals(
       new HashSet<>(Arrays.asList("phx_bkp_X_A_B_C", "phx_bkp_X_A_B_C_2", "phx_bkp_X_A_B_C_3")),
       used);
+  }
+
+  @Test
+  public void testAcceptsGeneratedIds() throws Exception {
+    BackupIds.validateBackupId(BackupIds.newBackupId());
+    BackupIds.validateOperationId(BackupIds.newOperationId());
+  }
+
+  @Test
+  public void testRejectsIdsThatEscapeTheRoot() {
+    for (String id : new String[] { null, "", ".", "..", "a/b", "../x", "a b" }) {
+      BackupException backup =
+        assertThrows(id, BackupException.class, () -> BackupIds.validateBackupId(id));
+      assertEquals(BackupErrorCode.USAGE, backup.getCode());
+      assertEquals(id, backup.getObjectName());
+
+      BackupException operation =
+        assertThrows(id, BackupException.class, () -> BackupIds.validateOperationId(id));
+      assertEquals(BackupErrorCode.USAGE, operation.getCode());
+      assertEquals(id, operation.getObjectName());
+    }
   }
 }

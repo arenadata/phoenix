@@ -47,6 +47,16 @@ public class BackupServiceTest {
   }
 
   @Test
+  public void testFileIsRefusedAsBackupRoot() throws Exception {
+    Path file = new Path(tmp.newFile("backups").toURI());
+    for (Path root : new Path[] { file, new Path(file, "daily") }) {
+      BackupException e = assertThrows(BackupException.class,
+        () -> BackupService.checkBackupRootWritable(root, conf));
+      assertEquals(BackupErrorCode.PRECONDITION_FAILED, e.getCode());
+    }
+  }
+
+  @Test
   public void testBackupRootMkdirPermissions() throws Exception {
     Path parent = new Path(tmp.newFolder("backups").toURI());
     BackupService.checkBackupRootWritable(new Path(parent, "phoenix/daily"), conf);

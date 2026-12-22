@@ -35,8 +35,8 @@ public final class ObjectRef {
   }
 
   /**
-   * The full name as Phoenix normalizes it. Reject quoted name with dot, e.g. "A.B": Phoenix
-   * would read it as schema A and table B.
+   * The full name as Phoenix normalizes it. Reject quoted name with dot, e.g. "A.B": Phoenix would
+   * read it as schema A and table B.
    */
   public static String normalizeFullName(String fullName) throws BackupException {
     boolean quoted = false;

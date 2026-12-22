@@ -98,6 +98,19 @@ public class CatalogRowsTest {
   }
 
   @Test
+  public void testCellsOfSkipsTablesWithTheSamePrefix() {
+    ObjectRef table = ObjectRef.of(null, "S", "T");
+    Cell header = new KeyValue(table.catalogKey(), FAMILY, SEQ_NUM, new byte[] { 1 });
+    Cell column = new KeyValue(Bytes.add(table.catalogKey(), Bytes.toBytes("\0ID")), FAMILY,
+      SEQ_NUM, new byte[] { 2 });
+    Cell other = new KeyValue(ObjectRef.of(null, "S", "T_X").catalogKey(), FAMILY, SEQ_NUM,
+      new byte[] { 3 });
+
+    assertEquals(Arrays.asList(header, column),
+      CatalogRows.cellsOf(Arrays.asList(header, column, other), table));
+  }
+
+  @Test
   public void testIndexLinkNames() {
     ObjectRef r = ObjectRef.of(null, "S", "T");
     byte[] linkType = Bytes.toBytes("LINK_TYPE");

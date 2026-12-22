@@ -119,6 +119,8 @@ public class BackupExporter {
       String sourceScheme = dataDir.getFileSystem(conf).getUri().getScheme();
       List<String> args = importArgs(snapshotName, dataDir, targetName, rootDir, sourceScheme,
         rootFs.getUri().getScheme());
+      rootFs.delete(SnapshotDescriptionUtils.getWorkingSnapshotDir(targetName, rootDir, conf),
+        true);
       LOG.info("Importing snapshot {} from {} to {} as {}", snapshotName, dataDir, rootDir,
         targetName);
       exitCode = runExportSnapshot(args);
@@ -130,13 +132,13 @@ public class BackupExporter {
       }
       throw new BackupException(BackupErrorCode.INTERNAL, snapshotName,
         "cannot import the snapshot from " + dataDir + ": " + e.getMessage(),
-        "see the log for the cause, then clone again", e);
+        "see the log for the cause, then try again", e);
     }
     if (exitCode != 0) {
       throw new BackupException(
         BackupErrorCode.INTERNAL, snapshotName, "importing the snapshot from " + dataDir
           + " failed (ExportSnapshot exit code " + exitCode + ")",
-        "see the log for the cause, then clone again");
+        "see the log for the cause, then try again");
     }
   }
 
@@ -242,7 +244,7 @@ public class BackupExporter {
       Path info = new Path(SnapshotDescriptionUtils.getCompletedSnapshotDir(snapshotName, rootDir),
         SnapshotDescriptionUtils.SNAPSHOTINFO_FILE);
       if (!rootFs.exists(info)) {
-        throw new BackupException(BackupErrorCode.PRECONDITION_FAILED, snapshotName,
+        throw BackupException.preconditionError(snapshotName,
           "the snapshot is not under hbase.rootdir " + rootDir, NEXT_STEP_ROOT);
       }
       return rootFs.getUri().getScheme();
