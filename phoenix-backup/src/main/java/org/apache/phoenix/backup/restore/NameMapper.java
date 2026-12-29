@@ -36,7 +36,6 @@ import org.apache.phoenix.backup.model.BackupObject;
 import org.apache.phoenix.backup.model.Manifest;
 import org.apache.phoenix.backup.model.ObjectKind;
 import org.apache.phoenix.backup.model.ObjectRef;
-import org.apache.phoenix.schema.PTable;
 import org.apache.phoenix.util.SchemaUtil;
 
 /**
@@ -180,7 +179,7 @@ public class NameMapper {
 
       backupName2CloneName.put(obj.getName(), objRef.getName());
 
-      if (!PTable.IndexType.LOCAL.name().equals(obj.getIndexType())) {
+      if (!obj.isLocalIndex()) {
         backupPhysical2ClonePhysical.put(obj.getPhysicalTable(), physicalName);
       }
     }

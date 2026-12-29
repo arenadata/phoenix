@@ -86,9 +86,7 @@ class BackupCommand extends BaseCommand {
     } finally {
       closeQuietly(conn);
     }
-    for (String warning : result.getWarnings()) {
-      out.progress("Warning: " + warning);
-    }
+    printWarnings(result.getWarnings(), out);
 
     List<String> objects = new ArrayList<>();
     for (BackupObject obj : result.getBackupSet().getObjects()) {

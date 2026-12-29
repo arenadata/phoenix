@@ -17,12 +17,25 @@
  */
 package org.apache.phoenix.backup.cli;
 
-import static org.junit.Assert.assertEquals;
-import static org.junit.Assert.assertFalse;
-import static org.junit.Assert.assertTrue;
-
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import org.apache.hadoop.conf.Configuration;
+import org.apache.hadoop.fs.FileSystem;
+import org.apache.hadoop.fs.Path;
+import org.apache.hadoop.hbase.Cell;
+import org.apache.hadoop.hbase.HConstants;
+import org.apache.hadoop.hbase.KeyValue;
+import org.apache.hadoop.hbase.util.Bytes;
+import org.apache.phoenix.backup.catalog.CellsFile;
+import org.apache.phoenix.backup.journal.JournalStoreTest;
+import org.apache.phoenix.backup.model.*;
+import org.apache.phoenix.backup.storage.BackupLayout;
+import org.apache.phoenix.thirdparty.org.apache.commons.cli.CommandLine;
+import org.apache.phoenix.thirdparty.org.apache.commons.cli.Options;
+import org.junit.Rule;
+import org.junit.Test;
+import org.junit.rules.TemporaryFolder;
+
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.OutputStream;
@@ -32,29 +45,8 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.EnumSet;
 import java.util.List;
-import org.apache.hadoop.conf.Configuration;
-import org.apache.hadoop.fs.FileSystem;
-import org.apache.hadoop.fs.Path;
-import org.apache.hadoop.hbase.Cell;
-import org.apache.hadoop.hbase.HConstants;
-import org.apache.hadoop.hbase.KeyValue;
-import org.apache.hadoop.hbase.util.Bytes;
-import org.apache.phoenix.backup.catalog.CellsFile;
-import org.apache.phoenix.backup.model.BackupObject;
-import org.apache.phoenix.backup.model.Manifest;
-import org.apache.phoenix.backup.model.ManifestIO;
-import org.apache.phoenix.backup.model.MetadataFileEntry;
-import org.apache.phoenix.backup.model.ObjectKind;
-import org.apache.phoenix.backup.model.PhysicalTableEntry;
-import org.apache.phoenix.backup.model.SourceInfo;
-import org.apache.phoenix.backup.model.StorageMode;
-import org.apache.phoenix.backup.storage.BackupLayout;
-import org.junit.Rule;
-import org.junit.Test;
-import org.junit.rules.TemporaryFolder;
 
-import org.apache.phoenix.thirdparty.org.apache.commons.cli.CommandLine;
-import org.apache.phoenix.thirdparty.org.apache.commons.cli.Options;
+import static org.junit.Assert.*;
 
 public class PhoenixBackupToolTest {
 
@@ -71,15 +63,16 @@ public class PhoenixBackupToolTest {
   public void testNoCommandPrintsUsage() throws Exception {
     assertEquals(1, run());
     assertTrue(err, err.contains("usage: phoenix-backup"));
-    for (String command : new String[] { "backup", "clone", "verify", "list", "describe" }) {
+    for (String command : new String[] { "backup", "clone", "restore", "verify", "list",
+      "describe" }) {
       assertTrue(command, err.contains(command));
     }
   }
 
   @Test
   public void testUnknownCommandPrintsUsage() throws Exception {
-    assertEquals(1, run("restore"));
-    assertTrue(err, err.contains("Unknown command: restore"));
+    assertEquals(1, run("unknown"));
+    assertTrue(err, err.contains("Unknown command: unknown"));
     assertTrue(err, err.contains("usage: phoenix-backup"));
     assertEquals("", out);
   }
@@ -114,7 +107,31 @@ public class PhoenixBackupToolTest {
   }
 
   @Test
+  public void testRestoreRequiresExplicitPreview() throws Exception {
+    assertEquals(1, run("restore", "--backup", "b1", "--table", "T"));
+    assertTrue(err, err.contains("pass --dry-run"));
+    for (String policy : new String[] { "ignore", "keep-rebuild" }) {
+      assertEquals(1,
+        run("restore", "--dry-run", "--backup", "b1", "--table", "T", "--on-new-index", policy));
+      assertTrue(err, err.contains("use drop"));
+    }
+  }
+
+  @Test
+  public void testRestoreRefusesStorageThatCannotKeepTheJournal() throws Exception {
+    Configuration conf = new Configuration(false);
+    conf.setClass("fs.s3a.impl", JournalStoreTest.FakeS3.class, FileSystem.class);
+    for (String mode : new String[] { "--dry-run", "--execute" }) {
+      assertEquals(2,
+        run(conf, "restore", mode, "--backup", "b1", "--table", "T", "--root", "s3a:///backups"));
+      assertTrue(err, err.contains("restore can't keep its journal on s3a"));
+    }
+  }
+
+  @Test
   public void testEveryCommandHasHelp() throws Exception {
+    assertEquals(0, run("restore", "--help"));
+    assertOptions(out, "--backup", "--table", "--dry-run", "--on-new-index", "--json");
     assertEquals(0, run("clone", "--help"));
     assertOptions(out, "--backup", "--table", "--as", "--root", "--map", "--dry-run", "--json");
     assertEquals(0, run("verify", "--help"));

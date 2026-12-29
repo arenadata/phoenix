@@ -18,6 +18,7 @@
 package org.apache.phoenix.backup.model;
 
 import com.fasterxml.jackson.annotation.JsonIgnore;
+import org.apache.phoenix.schema.PTable;
 
 /**
  * One Phoenix object in backup manifest.
@@ -45,6 +46,11 @@ public class BackupObject {
   @JsonIgnore
   public ObjectRef ref() {
     return ObjectRef.of(tenantId, schema, name);
+  }
+
+  @JsonIgnore
+  public boolean isLocalIndex() {
+    return PTable.IndexType.LOCAL.name().equals(indexType);
   }
 
   public int getId() {

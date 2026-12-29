@@ -19,6 +19,9 @@ package org.apache.phoenix.backup.cli;
 
 import java.io.IOException;
 import java.sql.SQLException;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
 import org.apache.hadoop.conf.Configuration;
@@ -28,6 +31,9 @@ import org.apache.hadoop.hbase.client.ConnectionFactory;
 import org.apache.hadoop.hbase.client.SnapshotDescription;
 import org.apache.phoenix.backup.error.BackupErrorCode;
 import org.apache.phoenix.backup.error.BackupException;
+import org.apache.phoenix.backup.journal.JournalStore;
+import org.apache.phoenix.backup.journal.RestoreJournal;
+import org.apache.phoenix.backup.journal.model.VerificationResult;
 import org.apache.phoenix.backup.model.StorageMode;
 import org.apache.phoenix.jdbc.PhoenixConnection;
 import org.apache.phoenix.query.QueryServices;
@@ -105,6 +111,39 @@ public abstract class BaseCommand {
       return admin.listSnapshots().stream().map(SnapshotDescription::getName)
         .collect(Collectors.toSet());
     }
+  }
+
+  static void printWarnings(VerificationResult verification, Output out) {
+    if (verification != null) {
+      printWarnings(verification.getWarnings(), out);
+    }
+  }
+
+  static Map<String, Object> rollbackFields(RestoreJournal journal) {
+    Map<String, Object> fields = new LinkedHashMap<>();
+    fields.put("state", journal.getState());
+    fields.put("table", journal.getTable());
+    fields.put("backupId", journal.getBackupId());
+    fields.put("safetyBackupId", journal.getSafetyBackupId());
+    fields.put("reverted", journal.isReverted());
+    fields.put("rollback", journal.getRollback());
+    fields.put("rollbackVerification", journal.getRollbackVerification());
+    return fields;
+  }
+
+  static int restoreError(JournalStore journals, BackupException failure, Output out) {
+    try {
+      RestoreJournal journal = journals.find(out.operationId());
+      printWarnings(journal.getRollbackVerification(), out);
+      return out.error(failure, rollbackFields(journal));
+    } catch (IOException | BackupException e) {
+      failure.addSuppressed(e);
+      return out.error(failure);
+    }
+  }
+
+  static void printWarnings(List<String> warnings, Output out) {
+    warnings.forEach(warning -> out.progress("Warning: " + warning));
   }
 
   static void closeQuietly(PhoenixConnection connection) {

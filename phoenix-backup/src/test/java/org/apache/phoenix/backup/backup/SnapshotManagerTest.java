@@ -29,6 +29,7 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -44,6 +45,8 @@ import org.apache.hadoop.hbase.client.RegionInfo;
 import org.apache.hadoop.hbase.client.RegionInfoBuilder;
 import org.apache.hadoop.hbase.client.SnapshotDescription;
 import org.apache.hadoop.hbase.client.SnapshotType;
+import org.apache.hadoop.hbase.client.TableDescriptor;
+import org.apache.hadoop.hbase.client.TableDescriptorBuilder;
 import org.apache.hadoop.hbase.security.AccessDeniedException;
 import org.apache.hadoop.hbase.snapshot.SnapshotDescriptionUtils;
 import org.apache.hadoop.hbase.snapshot.SnapshotDoesNotExistException;
@@ -63,6 +66,8 @@ public class SnapshotManagerTest {
   private final List<SnapshotDescription> requests = new ArrayList<>();
   private final Map<String, IOException> failOnSnapshot = new LinkedHashMap<>();
   private final Set<String> storeAndFail = new HashSet<>();
+
+  private final Map<TableName, TableDescriptor> descriptors = new HashMap<>();
 
   private Admin admin;
   private long clock = 1_765_380_612_000L;
@@ -98,6 +103,11 @@ public class SnapshotManagerTest {
       return null;
     }).when(admin).deleteSnapshot(anyString());
 
+    when(admin.getDescriptor(any(TableName.class))).thenAnswer(inv -> {
+      TableName tn = inv.getArgument(0);
+      return descriptors.getOrDefault(tn, TableDescriptorBuilder.newBuilder(tn).build());
+    });
+
     when(admin.getRegions(any(TableName.class))).thenAnswer(inv -> {
       TableName tn = inv.getArgument(0);
       return Arrays.asList(region(tn, "", "m", 0, false), region(tn, "m", "", 0, false),
@@ -129,6 +139,33 @@ public class SnapshotManagerTest {
     assertNull(first.getSizeBytes());
     assertEquals("SALES:ORDERS_IDX", entries.get(1).getName());
     assertEquals(PREFIX + "SALES_ORDERS_IDX", entries.get(1).getSnapshot());
+  }
+
+  @Test
+  public void testReadOnlyTableIsSnapshotWithoutFlush() throws Exception {
+    // HBase can't flush a read-only table and would retry the snapshot forever
+    TableName orders = TableName.valueOf("SALES.ORDERS");
+    descriptors.put(orders, TableDescriptorBuilder.newBuilder(orders).setReadOnly(true).build());
+
+    new SnapshotManager(admin).snapshotAll(ID, Arrays.asList("SALES.ORDERS", "SALES.CUSTOMERS"));
+
+    assertEquals(SnapshotType.SKIPFLUSH, requests.get(0).getType());
+    assertEquals(SnapshotType.FLUSH, requests.get(1).getType());
+  }
+
+  @Test
+  public void testTableBeingRestoredIsRefused() throws Exception {
+    TableName customers = TableName.valueOf("SALES.CUSTOMERS");
+    descriptors.put(customers, TableDescriptorBuilder.newBuilder(customers).setReadOnly(true)
+      .setValue("phoenix.restore.readonly.owner", "token").build());
+
+    BackupException e = expectFailure(Arrays.asList("SALES.ORDERS", "SALES.CUSTOMERS"));
+
+    assertEquals(BackupErrorCode.CONFLICT, e.getCode());
+    assertEquals("SALES.CUSTOMERS", e.getObjectName());
+    assertTrue(e.getMessage(), e.getMessage().contains("is being restored"));
+    assertEquals("only SALES.ORDERS was requested", 1, requests.size());
+    assertTrue(store.keySet().toString(), store.isEmpty());
   }
 
   @Test

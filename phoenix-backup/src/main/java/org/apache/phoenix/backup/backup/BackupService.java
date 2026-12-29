@@ -27,6 +27,7 @@ import java.util.Collections;
 import java.util.EnumSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeMap;
 import java.util.function.Consumer;
 import java.util.stream.Collectors;
@@ -37,14 +38,17 @@ import org.apache.hadoop.fs.permission.FsAction;
 import org.apache.hadoop.hbase.Cell;
 import org.apache.hadoop.hbase.ClusterMetrics;
 import org.apache.hadoop.hbase.TableName;
+import org.apache.hadoop.hbase.TableNotFoundException;
 import org.apache.hadoop.hbase.client.Admin;
 import org.apache.hadoop.hbase.client.Connection;
 import org.apache.hadoop.hbase.client.ConnectionFactory;
+import org.apache.hadoop.hbase.client.TableDescriptor;
 import org.apache.hadoop.security.AccessControlException;
 import org.apache.hadoop.security.UserGroupInformation;
 import org.apache.hadoop.util.ShutdownHookManager;
 import org.apache.phoenix.backup.catalog.CatalogRows;
 import org.apache.phoenix.backup.catalog.CellsFile;
+import org.apache.phoenix.backup.catalog.TableLookup;
 import org.apache.phoenix.backup.error.BackupErrorCode;
 import org.apache.phoenix.backup.error.BackupException;
 import org.apache.phoenix.backup.model.BackupObject;
@@ -63,7 +67,6 @@ import org.apache.phoenix.backup.storage.BackupIds;
 import org.apache.phoenix.backup.storage.BackupLayout;
 import org.apache.phoenix.coprocessorclient.MetaDataProtocol;
 import org.apache.phoenix.jdbc.PhoenixConnection;
-import org.apache.phoenix.jdbc.PhoenixDatabaseMetaData;
 import org.apache.phoenix.schema.PTableType;
 import org.apache.phoenix.schema.tool.SchemaExtractionProcessor;
 import org.apache.phoenix.util.SchemaUtil;
@@ -82,7 +85,7 @@ public class BackupService {
 
   private static final Logger LOG = LoggerFactory.getLogger(BackupService.class);
 
-  public static final String TOOL_NAME = "phoenix-backup";
+  private static final String TOOL_NAME = "phoenix-backup";
 
   private final PhoenixConnection connection;
   private final Configuration fsConf;
@@ -110,16 +113,16 @@ public class BackupService {
     validate(request);
     String operationId =
       MoreObjects.firstNonNull(request.getOperationId(), BackupIds.newOperationId());
-    if (request.isDryRun()) {
-      BackupSet set = resolve(request);
-      return new BackupResult(operationId, null, null, set, set.getWarnings());
-    }
-    String backupId = BackupIds.newBackupId();
-
     checkBackupRootWritable(new Path(request.getRoot()), fsConf);
     if (request.getStorage().contains(StorageMode.EXPORT)) {
       new BackupExporter(fsConf).checkClusterAccess(FsAction.READ);
     }
+    if (request.isDryRun()) {
+      BackupSet set = resolve(request);
+      checkHBaseTables(set);
+      return new BackupResult(operationId, null, null, set, set.getWarnings());
+    }
+    String backupId = BackupIds.newBackupId();
 
     Admin admin;
     try {
@@ -134,7 +137,7 @@ public class BackupService {
 
     try {
       LOG.info("Operation {}: backup {} of {}", operationId, backupId, request.getTables());
-      return run(request, operationId, backupId, admin);
+      return run(request, operationId, backupId, admin, null);
     } finally {
       try {
         ShutdownHookManager.get().removeShutdownHook(cleanUpIfStopped);
@@ -171,8 +174,38 @@ public class BackupService {
     }
   }
 
-  private BackupResult run(BackupRequest request, String operationId, String backupId, Admin admin)
-    throws BackupException {
+  /**
+   * Takes the safety backup of a restore, just before the restore replaces the table. The tables
+   * must be disabled.
+   */
+  public BackupResult createSafetyBackup(Path root, String operationId, String backupId,
+    BackupSet set, Admin admin) throws BackupException, IOException {
+    checkBackupRootWritable(root, fsConf);
+    for (String name : set.physicalTablesInSnapshotOrder()) {
+      if (!admin.isTableDisabled(TableName.valueOf(name))) {
+        throw BackupException.conflictError(name,
+          "safety backup requires offline storage", "check the restore disable steps");
+      }
+    }
+    BackupRequest request = new BackupRequest();
+    request.setRoot(root.toString());
+    request.setStorage(EnumSet.of(StorageMode.IN_CLUSTER));
+    request.setMaxAttempts(1);
+    discardUnfinished(new BackupLayout(root, backupId), admin);
+    return run(request, operationId, backupId, admin, set);
+  }
+
+  private void discardUnfinished(BackupLayout layout, Admin admin) throws IOException {
+    // killed restore may leave a safety backup without a manifest, which nothing can use
+    FileSystem fs = layout.backupDir().getFileSystem(fsConf);
+    if (!fs.exists(layout.manifest())) {
+      new SnapshotManager(admin).deleteAllOf(layout.backupDir().getName());
+      deleteQuietly(fs, layout.backupDir());
+    }
+  }
+
+  private BackupResult run(BackupRequest request, String operationId, String backupId, Admin admin,
+    BackupSet safetyBackupSet) throws BackupException {
     Configuration conf = connection.getQueryServices().getConfiguration();
     Path root = new Path(request.getRoot());
     BackupLayout layout = new BackupLayout(root, backupId);
@@ -180,14 +213,18 @@ public class BackupService {
     try {
       fs = root.getFileSystem(fsConf);
       if (fs.exists(layout.backupDir())) {
+        if (safetyBackupSet != null) {
+          throw BackupException.conflictError(layout.backupDir().toString(),
+            "a safety backup already exists for this restore",
+            "inspect the existing safety backup before resuming the operation");
+        }
         throw new BackupException(BackupErrorCode.INTERNAL, layout.backupDir().toString(),
           "the backup directory already exists", "retry, the next backup will have another ID");
       }
     } catch (IOException e) {
       throw storageError(root, e);
     }
-    TableName catalogTable =
-      SchemaUtil.getPhysicalTableName(PhoenixDatabaseMetaData.SYSTEM_CATALOG_NAME_BYTES, conf);
+    TableName catalogTable = TableLookup.systemCatalog(conf);
     SnapshotManager snapshotManager = new SnapshotManager(admin);
     snapshotManager.setAfterSnapshotHook(afterSnapshotHook);
     MetadataCapture capture = new MetadataCapture(admin.getConnection(), catalogTable);
@@ -199,9 +236,10 @@ public class BackupService {
       int attempt = 0;
       while (true) {
         attempt++;
-        set = resolve(request);
+        set = safetyBackupSet == null ? resolve(request) : safetyBackupSet;
         snapshots = snapshotManager.snapshotAll(backupId, set.physicalTablesInSnapshotOrder());
         try {
+          checkRegionsCompacted(admin, set);
           cells = capture.capture(set);
           break;
         } catch (BackupException e) {
@@ -213,9 +251,9 @@ public class BackupService {
           }
           LOG.warn("Attempt {} of {} of backup {}: {}, trying again...", attempt,
             request.getMaxAttempts(), backupId, e.getMessage());
-        } catch (IOException | RuntimeException e) {
+        } catch (Throwable t) {
           snapshotManager.deleteQuietly(snapshotNames(snapshots));
-          throw internalError("cannot capture the catalog: " + e.getMessage(), e);
+          throw internalError("cannot capture the catalog: " + BackupException.messageOf(t), t);
         }
       }
 
@@ -231,16 +269,46 @@ public class BackupService {
         LOG.info("Operation {}: backup {} complete in {}", operationId, backupId,
           layout.backupDir());
         return new BackupResult(operationId, backupId, manifest, set, warnings);
-      } catch (BackupException | IOException | RuntimeException e) {
+      } catch (Throwable t) {
         deleteQuietly(fs, layout.backupDir());
         snapshotManager.deleteQuietly(snapshotNames(snapshots));
-        if (e instanceof BackupException) {
-          throw (BackupException) e;
+        if (t instanceof BackupException) {
+          throw (BackupException) t;
         }
-        throw storageError(layout.backupDir(), e);
+        throw storageError(layout.backupDir(), t);
       }
     } catch (BackupException e) {
       throw snapshotManager.withLeftBehind(e);
+    }
+  }
+
+  private void checkHBaseTables(BackupSet set) throws BackupException {
+    try (Admin admin = connection.getQueryServices().getAdmin()) {
+      for (String name : set.physicalTablesInSnapshotOrder()) {
+        BackupPreconditions.checkNotBeingRestored(descriptorOf(admin, name));
+      }
+      checkRegionsCompacted(admin, set);
+    } catch (IOException | SQLException e) {
+      throw internalError("cannot check the HBase tables: " + e.getMessage(), e);
+    }
+  }
+
+  private static TableDescriptor descriptorOf(Admin admin, String table)
+    throws IOException, BackupException {
+    try {
+      return admin.getDescriptor(TableName.valueOf(table));
+    } catch (TableNotFoundException e) {
+      throw BackupPreconditions.missingTableError(table, e);
+    }
+  }
+
+  private static void checkRegionsCompacted(Admin admin, BackupSet set)
+    throws IOException, BackupException {
+    Set<String> tablesWithLocalIndexes = set.getObjects().stream()
+      .filter(BackupObject::isLocalIndex).map(BackupObject::getPhysicalTable)
+      .collect(Collectors.toSet());
+    for (String table : tablesWithLocalIndexes) {
+      BackupPreconditions.checkRegionsCompacted(admin.getConnection(), TableName.valueOf(table));
     }
   }
 
@@ -416,20 +484,24 @@ public class BackupService {
       while (!fs.exists(existing) && existing.getParent() != null) {
         existing = existing.getParent();
       }
+      if (!fs.getFileStatus(existing).isDirectory()) {
+        throw BackupException.preconditionError(root.toString(),
+          existing + " is not a directory", "give a directory as the backup root");
+      }
       fs.access(existing, FsAction.WRITE);
     } catch (IOException e) {
       throw storageError(root, e);
     }
   }
 
-  private static BackupException storageError(Path path, Exception e) {
+  private static BackupException storageError(Path path, Throwable e) {
     if (e instanceof AccessControlException) {
       return BackupException.permissionDenied(path.toString(), "cannot write the backup", e,
         "run as a user who can write to the backup root");
     }
     return new BackupException(BackupErrorCode.INTERNAL, path.toString(),
-      "cannot write the backup: " + e.getMessage(), "check the backup root file system, then retry",
-      e);
+      "cannot write the backup: " + BackupException.messageOf(e),
+      "check the backup root file system, then retry", e);
   }
 
   private static BackupException usageError(String message, String nextStep) {

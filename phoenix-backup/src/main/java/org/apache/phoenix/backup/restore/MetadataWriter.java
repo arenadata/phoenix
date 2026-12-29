@@ -29,6 +29,7 @@ import org.apache.hadoop.hbase.client.ColumnFamilyDescriptor;
 import org.apache.hadoop.hbase.client.Mutation;
 import org.apache.hadoop.hbase.util.Bytes;
 import org.apache.hadoop.hbase.util.Pair;
+import org.apache.phoenix.backup.catalog.TableLookup;
 import org.apache.phoenix.backup.error.BackupErrorCode;
 import org.apache.phoenix.backup.error.BackupException;
 import org.apache.phoenix.backup.model.BackupObject;
@@ -39,7 +40,6 @@ import org.apache.phoenix.query.ConnectionQueryServices;
 import org.apache.phoenix.query.QueryConstants;
 import org.apache.phoenix.schema.PTable;
 import org.apache.phoenix.schema.PTableType;
-import org.apache.phoenix.util.PhoenixRuntime;
 import org.apache.phoenix.util.SchemaUtil;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -64,7 +64,7 @@ public class MetadataWriter {
     throws BackupException, SQLException {
     String name = cloneObject.ref().getFullName();
     boolean index = cloneObject.getType() == ObjectKind.INDEX;
-    boolean local = index && PTable.IndexType.LOCAL.name().equals(cloneObject.getIndexType());
+    boolean local = cloneObject.isLocalIndex();
     ConnectionQueryServices queryServices = connection.getQueryServices();
     boolean namespaceMapped =
       SchemaUtil.isNamespaceMappingEnabled(PTableType.TABLE, queryServices.getConfiguration());
@@ -76,16 +76,16 @@ public class MetadataWriter {
 
     switch (result.getMutationCode()) {
       case TABLE_NOT_FOUND:
-        return PhoenixRuntime.getTableNoCache(connection, name);
+        return TableLookup.requireNoCache(connection, name);
       case TABLE_ALREADY_EXISTS:
       case NEWER_TABLE_FOUND:
         throw new BackupException(BackupErrorCode.CONFLICT, name,
-          name + " was created by someone else during the clone",
-          "choose another target name then clone again");
+          name + " was created by someone else meanwhile",
+          "drop it if it isn't needed or use another name, then try again");
       default:
         throw new BackupException(BackupErrorCode.INTERNAL, name,
           "the server refused to create " + name + ": " + result.getMutationCode(),
-          "see the server log then clone again");
+          "see the server log, then try again");
     }
   }
 
@@ -114,7 +114,7 @@ public class MetadataWriter {
     } catch (IOException | SQLException e) {
       throw new BackupException(BackupErrorCode.INTERNAL, physicalTable,
         "cannot read the column families of HBase table " + physicalTable + ": " + e.getMessage(),
-        "check the cluster is reachable then clone again", e);
+        "check that the cluster is reachable, then try again", e);
     } finally {
       // closed apart: a failed close doesn't undo the read
       if (admin != null) {

@@ -71,8 +71,8 @@ public class PhoenixBackupTool extends Configured implements Tool {
     this.out = out;
     this.err = err;
     this.commands = Stream
-      .of(new BackupCommand(), new CloneCommand(), new VerifyCommand(), new ListCommand(),
-        new DescribeCommand())
+      .of(new BackupCommand(), new CloneCommand(), new RestoreCommand(), new StatusCommand(),
+        new ResumeCommand(), new VerifyCommand(), new ListCommand(), new DescribeCommand())
       .collect(Collectors.toMap(BaseCommand::name, Function.identity(), (a, b) -> {
         throw new IllegalStateException("two commands named " + a.name());
       }, LinkedHashMap::new));
@@ -119,16 +119,19 @@ public class PhoenixBackupTool extends Configured implements Tool {
       return BackupErrorCode.USAGE.exitCode();
     }
     Output output = new Output(out, err, cmd.hasOption(BaseCommand.JSON));
-    output.begin(command.name(), BackupIds.newOperationId());
+    output.begin(command.name(),
+      command instanceof StatusCommand || command instanceof ResumeCommand
+        ? cmd.getOptionValue("operation")
+        : BackupIds.newOperationId());
     try {
       return command.execute(cmd, getConf(), output);
     } catch (BackupException e) {
       LOG.debug("Operation {} failed", output.operationId(), e);
       return output.error(e);
-    } catch (Exception e) {
-      LOG.error("Operation {} failed", output.operationId(), e);
-      return output.error(new BackupException(BackupErrorCode.INTERNAL, null, e.toString(),
-        "see the log for the stack trace of operation " + output.operationId(), e));
+    } catch (Throwable t) {
+      LOG.error("Operation {} failed", output.operationId(), t);
+      return output.error(new BackupException(BackupErrorCode.INTERNAL, null, t.toString(),
+        "see the log for the stack trace of operation " + output.operationId(), t));
     }
   }
 

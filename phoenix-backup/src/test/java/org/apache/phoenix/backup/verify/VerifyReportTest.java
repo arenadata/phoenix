@@ -19,6 +19,7 @@ package org.apache.phoenix.backup.verify;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
 import java.util.ArrayList;
@@ -51,7 +52,7 @@ public class VerifyReportTest {
   @Test
   public void testRowCountDifferenceFailsWhenEqualCountsAreRequired() {
     VerifyReport r = report(0, 500);
-    r.requireEqualCounts();
+    r.enable(VerifyReport.Setting.REQUIRE_EQUAL_COUNTS);
 
     assertFalse(r.passed());
     assertEquals(Arrays.asList("SALES.ORDERS: Phoenix reads 0 rows but HBase holds 500"),
@@ -62,7 +63,7 @@ public class VerifyReportTest {
   @Test
   public void testEqualCountsPassWhenRequired() {
     VerifyReport r = report(200, 200);
-    r.requireEqualCounts();
+    r.enable(VerifyReport.Setting.REQUIRE_EQUAL_COUNTS);
 
     assertTrue(r.passed());
   }
@@ -74,8 +75,8 @@ public class VerifyReportTest {
 
     assertTrue(r.passed());
     assertEquals(Collections.singletonMap("SALES.ORDERS_IDX_G", "DISABLE"), r.getSkippedIndexes());
-    assertEquals(Collections.singletonList(
-            "SALES.ORDERS_IDX_G is DISABLE, not ACTIVE, so it wasn't verified"),
+    assertEquals(
+      Collections.singletonList("SALES.ORDERS_IDX_G is DISABLE, not ACTIVE, so it wasn't verified"),
       r.warnings());
   }
 
@@ -83,7 +84,7 @@ public class VerifyReportTest {
   public void testSkippedIndexFailsWhenAllIndexesAreRequired() {
     VerifyReport r = report(200, 200);
     r.skipIndex("SALES.ORDERS_IDX_G", "DISABLE");
-    r.requireAllIndexes();
+    r.enable(VerifyReport.Setting.REQUIRE_ALL_INDEXES);
 
     assertFalse(r.passed());
     assertEquals(
@@ -96,12 +97,65 @@ public class VerifyReportTest {
   public void testRequiredIndexThatIsGoneFails() {
     VerifyReport r = report(200, 200, index("SALES.ORDERS_IDX_G", 200, 0, 0));
     r.skipIndex("SALES.ORDERS_IDX_U", "DISABLE");
-    r.requireIndexes(
+    r.addRequiredIndexes(
       Arrays.asList("SALES.ORDERS_IDX_G", "SALES.ORDERS_IDX_U", "SALES.ORDERS_IDX_L"));
 
     assertFalse(r.passed());
     assertEquals(Collections.singletonList("SALES.ORDERS_IDX_L is missing, so it wasn't verified"),
       r.errors());
+  }
+
+  @Test
+  public void testIndexThatNobodyExpectedOnlyWarns() {
+    VerifyReport r = report(200, 200, index("SALES.ORDERS_IDX_G", 200, 0, 0),
+      index("SALES.ORDERS_IDX_NEW", 100, 100, 0));
+    r.skipIndex("SALES.ORDERS_IDX_BUILDING", "BUILDING");
+    r.addRequiredIndexes(Collections.singletonList("SALES.ORDERS_IDX_G"));
+    r.enable(VerifyReport.Setting.REQUIRE_ALL_INDEXES,
+      VerifyReport.Setting.ONLY_REQUIRED_INDEXES);
+
+    assertEquals(Collections.emptyList(), r.errors());
+    assertEquals(
+      Arrays.asList("SALES.ORDERS_IDX_NEW: 100 missing, 0 invalid and 0 extra index rows",
+        "SALES.ORDERS_IDX_BUILDING is BUILDING, not ACTIVE, so it wasn't verified"),
+      r.warnings());
+  }
+
+  @Test
+  public void testExpectedIndexMustBeActiveAndCorrect() {
+    VerifyReport r = report(200, 200, index("SALES.ORDERS_IDX_G", 190, 10, 0));
+    r.skipIndex("SALES.ORDERS_IDX_U", "DISABLE");
+    r.addRequiredIndexes(
+      Arrays.asList("SALES.ORDERS_IDX_G", "SALES.ORDERS_IDX_U", "SALES.ORDERS_IDX_L"));
+    r.enable(VerifyReport.Setting.REQUIRE_ALL_INDEXES,
+      VerifyReport.Setting.ONLY_REQUIRED_INDEXES);
+
+    assertEquals(Arrays.asList("SALES.ORDERS_IDX_G: 10 missing, 0 invalid and 0 extra index rows",
+      "SALES.ORDERS_IDX_U is DISABLE, not ACTIVE, so it wasn't verified",
+      "SALES.ORDERS_IDX_L is missing, so it wasn't verified"), r.errors());
+    assertEquals(Collections.emptyList(), r.warnings());
+  }
+
+  @Test
+  public void testOnlyRequiredIndexesNeedsTheirNames() {
+    VerifyReport r = report(200, 200, index("SALES.ORDERS_IDX_G", 190, 10, 0));
+
+    assertThrows(IllegalStateException.class,
+      () -> r.enable(VerifyReport.Setting.ONLY_REQUIRED_INDEXES));
+    assertFalse(r.passed());
+  }
+
+  @Test
+  public void testTableWithoutRequiredIndexes() {
+    VerifyReport r = report(200, 200, index("SALES.ORDERS_IDX_NEW", 100, 100, 0));
+    r.addRequiredIndexes(Collections.emptyList());
+    r.enable(VerifyReport.Setting.ONLY_REQUIRED_INDEXES);
+
+    assertTrue(r.passed());
+    assertEquals(
+      Collections.singletonList(
+        "SALES.ORDERS_IDX_NEW: 100 missing, 0 invalid and 0 extra index rows"),
+      r.warnings());
   }
 
   @Test
@@ -112,6 +166,37 @@ public class VerifyReportTest {
     assertFalse(r.passed());
     assertEquals(Arrays.asList("SALES.ORDERS_IDX_G: 10 missing, 0 invalid and 0 extra index rows",
       "SALES.ORDERS_IDX_U: 0 missing, 1 invalid and 0 extra index rows"), r.errors());
+  }
+
+  @Test
+  public void testWrongLocalIndexOfACopyOnlyWarns() {
+    VerifyReport.IndexResult local = index("SALES.ORDERS_IDX_L", 190, 10, 0);
+    local.setType("LOCAL");
+    VerifyReport r = report(200, 200, local, index("SALES.ORDERS_IDX_G", 199, 0, 1));
+    r.addRequiredIndexes(Arrays.asList("SALES.ORDERS_IDX_L", "SALES.ORDERS_IDX_G"));
+    r.enable(VerifyReport.Setting.ONLY_REQUIRED_INDEXES,
+      VerifyReport.Setting.ALLOW_WRONG_LOCAL_INDEXES);
+
+    assertEquals(Collections.singletonList(
+      "SALES.ORDERS_IDX_G: 0 missing, 1 invalid and 0 extra index rows"), r.errors());
+    assertEquals(
+      Collections.singletonList("SALES.ORDERS_IDX_L: 10 missing, 0 invalid and 0 extra index rows."
+        + " Queries that use this index can return wrong results until you drop it and create it"
+        + " again. Don't use ALTER INDEX ... REBUILD, Phoenix can leave a local index empty after"
+        + " it"),
+      r.warnings());
+  }
+
+  @Test
+  public void testWrongLocalIndexFailsTheVerifyCommand() {
+    VerifyReport.IndexResult local = index("SALES.ORDERS_IDX_L", 190, 10, 0);
+    local.setType("LOCAL");
+    VerifyReport r = report(200, 200, local);
+    r.enable(VerifyReport.Setting.REQUIRE_ALL_INDEXES);
+
+    assertEquals(Collections.singletonList(
+      "SALES.ORDERS_IDX_L: 10 missing, 0 invalid and 0 extra index rows"), r.errors());
+    assertEquals(Collections.emptyList(), r.warnings());
   }
 
   @Test

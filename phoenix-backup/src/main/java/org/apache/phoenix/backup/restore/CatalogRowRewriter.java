@@ -145,6 +145,7 @@ public class CatalogRowRewriter {
       // them by that name only when the column is empty, so it isn't copied
       if (
         Bytes.equals(qualifier, LAST_DDL_TIMESTAMP_BYTES)
+          || SavedSystemCatalogRows.isPhoenixRestoreTag(cell)
           || Bytes.equals(qualifier, PHYSICAL_TABLE_NAME_BYTES)
           || (headerRow && Bytes.equals(qualifier, IS_NAMESPACE_MAPPED_BYTES))
       ) {

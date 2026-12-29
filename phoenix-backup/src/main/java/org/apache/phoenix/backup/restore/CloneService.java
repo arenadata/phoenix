@@ -23,15 +23,13 @@ import java.sql.Statement;
 import java.util.*;
 import java.util.function.Consumer;
 import java.util.function.Function;
-import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.FileSystem;
 import org.apache.hadoop.fs.Path;
 import org.apache.hadoop.hbase.Cell;
-import org.apache.hadoop.hbase.CellUtil;
-import org.apache.hadoop.hbase.HConstants;
+import org.apache.hadoop.hbase.DoNotRetryIOException;
 import org.apache.hadoop.hbase.TableExistsException;
 import org.apache.hadoop.hbase.TableName;
 import org.apache.hadoop.hbase.client.Admin;
@@ -39,13 +37,13 @@ import org.apache.hadoop.hbase.client.Mutation;
 import org.apache.hadoop.hbase.client.Put;
 import org.apache.hadoop.hbase.client.TableDescriptor;
 import org.apache.hadoop.hbase.client.TableDescriptorBuilder;
-import org.apache.hadoop.hbase.snapshot.SnapshotDoesNotExistException;
 import org.apache.hadoop.hbase.util.Bytes;
 import org.apache.hadoop.security.AccessControlException;
 import org.apache.phoenix.backup.backup.BackupExporter;
-import org.apache.phoenix.backup.backup.BackupPreconditions;
 import org.apache.phoenix.backup.backup.SnapshotManager;
+import org.apache.phoenix.backup.catalog.CatalogRows;
 import org.apache.phoenix.backup.catalog.CellsFile;
+import org.apache.phoenix.backup.catalog.TableLookup;
 import org.apache.phoenix.backup.error.BackupErrorCode;
 import org.apache.phoenix.backup.error.BackupException;
 import org.apache.phoenix.backup.model.BackupObject;
@@ -58,18 +56,12 @@ import org.apache.phoenix.backup.storage.BackupLayout;
 import org.apache.phoenix.backup.verify.TableVerifier;
 import org.apache.phoenix.backup.verify.VerifyReport;
 import org.apache.phoenix.jdbc.PhoenixConnection;
-import org.apache.phoenix.query.ConnectionQueryServices;
 import org.apache.phoenix.query.QueryServices;
-import org.apache.phoenix.schema.PNameFactory;
 import org.apache.phoenix.schema.PTable;
 import org.apache.phoenix.schema.PTableType;
 import org.apache.phoenix.schema.SequenceAlreadyExistsException;
 import org.apache.phoenix.schema.SequenceKey;
-import org.apache.phoenix.schema.SequenceNotFoundException;
-import org.apache.phoenix.schema.TableNotFoundException;
-import org.apache.phoenix.util.ByteUtil;
 import org.apache.phoenix.util.MetaDataUtil;
-import org.apache.phoenix.util.PhoenixRuntime;
 import org.apache.phoenix.util.SchemaUtil;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -83,8 +75,6 @@ import org.apache.phoenix.thirdparty.com.google.common.base.MoreObjects;
 public class CloneService {
 
   private static final Logger LOG = LoggerFactory.getLogger(CloneService.class);
-
-  private static final byte[] OBJECT_RANGE_END = new byte[] { 1 };
 
   @FunctionalInterface
   private interface PrivateConnectionFactory {
@@ -128,7 +118,7 @@ public class CloneService {
     List<Cell> cells;
     try {
       FileSystem fs = layout.backupDir().getFileSystem(fsConf);
-      manifest = readManifest(fs, layout);
+      manifest = ManifestIO.read(fs, layout.manifest());
       cells = CellsFile.readChecked(fs, layout, manifest, "clone from another backup");
     } catch (AccessControlException e) {
       throw BackupException.permissionDenied(req.getBackupId(),
@@ -191,16 +181,18 @@ public class CloneService {
           exec.run(step);
           afterStepHook.accept(step);
         }
-      } catch (Exception e) {
-        BackupException failure = failure(e, currStep);
+        exec.allowWrites();
+      } catch (Throwable t) {
+        BackupException failure = failure(t, currStep);
         LOG.error("Clone {} failed at {}, will rollback", operationId, currStep, failure);
         exec.rollback(failure);
         throw failure;
       }
       List<String> notDeleted = exec.deleteImportedSnapshots();
       LOG.info("Clone {}: done, {} objects", operationId, exec.createdObjects.size());
-      return new CloneResult(operationId, plan, exec.report, exec.createdObjects,
-        SnapshotManager.notDeletedWarnings(notDeleted));
+      List<String> warnings = new ArrayList<>(exec.warnings);
+      warnings.addAll(SnapshotManager.notDeletedWarnings(notDeleted));
+      return new CloneResult(operationId, plan, exec.report, exec.createdObjects, warnings);
     } catch (SQLException e) {
       throw new BackupException(BackupErrorCode.INTERNAL, null,
         "cannot plan the clone: " + e.getMessage(),
@@ -233,6 +225,10 @@ public class CloneService {
     private final Admin admin;
 
     private final MetadataWriter metadataWriter;
+    private final LocalIndexSequence localIndexSequence;
+    private final DefinitionComparator definitionComparator;
+    private final SnapshotComparator snapshotComparator;
+    private final RestoreTableLock tableLock;
 
     private final Map<String, BackupObject> backupFullName2Object;
     private final String targetTable;
@@ -242,6 +238,8 @@ public class CloneService {
     private final List<String> importedSnapshots = new ArrayList<>();
     private final List<TableName> clonedHBaseTables = new ArrayList<>();
     private final Map<String, String> createdObjects = new LinkedHashMap<>();
+    private final Map<String, String> hBaseTableSnapshots = new LinkedHashMap<>();
+    private final List<String> warnings = new ArrayList<>();
 
     private boolean dropTableOnRollback;
     private boolean targetAlreadyExists;
@@ -254,6 +252,10 @@ public class CloneService {
       NameMapper nameMapper, List<Cell> cells, Admin admin) {
       this.connection = connection;
       this.metadataWriter = new MetadataWriter(connection);
+      this.localIndexSequence = new LocalIndexSequence(connection);
+      this.definitionComparator = new DefinitionComparator(connection, admin);
+      this.snapshotComparator = new SnapshotComparator(admin, fsConf);
+      this.tableLock = new RestoreTableLock(admin, operationId);
       this.operationId = operationId;
       this.nameMapper = nameMapper;
       this.cells = cells;
@@ -273,7 +275,7 @@ public class CloneService {
         case IMPORT_SNAPSHOT:
           // the name holds the operation ID: a snapshot that already has it isn't this clone's,
           // so it isn't recorded and the rollback keeps it
-          if (snapshotExists(admin, step.getTarget())) {
+          if (SnapshotManager.find(admin, step.getTarget()) != null) {
             throw new BackupException(BackupErrorCode.CONFLICT, step.getTarget(),
               "snapshot " + step.getTarget() + " already exists",
               "clone again with another operation ID");
@@ -303,6 +305,7 @@ public class CloneService {
     private void cloneSnapshot(ClonePlan.Step step) throws BackupException, IOException {
       TableName table = TableName.valueOf(step.getTarget());
       clonedHBaseTables.add(table);
+      hBaseTableSnapshots.put(step.getTarget(), step.getSource());
       try {
         admin.cloneSnapshot(step.getSource(), table);
       } catch (TableExistsException e) {
@@ -311,6 +314,8 @@ public class CloneService {
         throw new BackupException(BackupErrorCode.CONFLICT, step.getTarget(),
           "HBase table " + table + " was created by someone else during the clone",
           "choose another target name, then clone again", e);
+      } catch (IOException e) {
+        throw cloneSnapshotError(step, e);
       }
 
       // clone_snapshot copies the source DATA_TABLE_NAME. Phoenix reads it on region split and
@@ -322,12 +327,16 @@ public class CloneService {
           .setValue(MetaDataUtil.DATA_TABLE_NAME_PROP_BYTES, Bytes.toBytes(targetDataPhysical))
           .build());
       }
+      // Phoenix clients see the clone before it's verified. A row written then would fail the
+      // verification, and the rollback would delete it
+      tableLock.lockTable(table);
     }
 
     private void writeMetadata(ClonePlan.Step step) throws BackupException, SQLException {
       BackupObject source = backupFullName2Object.get(step.getSource());
       ObjectRef target = nameMapper.getCloneObjName(source.ref());
-      List<Mutation> rows = CatalogRowRewriter.rewrite(cellsOf(cells, source.ref()), nameMapper);
+      List<Mutation> rows =
+          CatalogRowRewriter.rewrite(CatalogRows.cellsOf(cells, source.ref()), nameMapper);
       BackupObject targetObject = toCloneObject(source, target);
       if (source.getType() == ObjectKind.TABLE) {
         indexLinks = CatalogRowRewriter.extractIndexLinks(rows);
@@ -360,30 +369,22 @@ public class CloneService {
           }
           throw e;
         }
-        parentTable = PhoenixRuntime.getTableNoCache(connection, targetTable);
+        parentTable = TableLookup.requireNoCache(connection, targetTable);
       }
       createdObjects.put(source.ref().getFullName(), target.getFullName());
     }
 
     private void createIndexIdSequence(ClonePlan.Step step) throws BackupException, SQLException {
-      long maxLocalIndexId = PhoenixRuntime.getTableNoCache(connection, targetTable).getIndexes()
+      long maxLocalIndexId = TableLookup.requireNoCache(connection, targetTable).getIndexes()
         .stream().filter(index -> PTable.IndexType.LOCAL.equals(index.getIndexType()))
         .mapToLong(PTable::getViewIndexId).max().orElseThrow(() -> new IllegalStateException(
           "planned sequence " + step.getTarget() + ", but " + targetTable + " has no local index"));
 
-      ConnectionQueryServices queryService = connection.getQueryServices();
       SequenceKey key =
-        MetaDataUtil.getViewIndexSequenceKey(null, PNameFactory.newName(targetDataPhysical),
-          queryService.getSequenceSaltBuckets(), nameMapper.isNamespaceMapped());
-      String name = SchemaUtil.getTableName(key.getSchemaName(), key.getSequenceName());
-      if (!name.equals(step.getTarget())) {
-        throw new IllegalStateException("planned sequence " + step.getTarget() + ", found " + name);
-      }
-
+        localIndexSequence.key(nameMapper.getCloneTable(), nameMapper.isNamespaceMapped());
+      String name = LocalIndexSequence.nameOf(key);
       try {
-        queryService.createSequence(key.getTenantId(), key.getSchemaName(), key.getSequenceName(),
-          maxLocalIndexId + 1, 1, 1, Long.MIN_VALUE, Long.MAX_VALUE, false,
-          HConstants.LATEST_TIMESTAMP);
+        localIndexSequence.create(key, maxLocalIndexId + 1);
       } catch (SequenceAlreadyExistsException e) {
         throw new BackupException(BackupErrorCode.CONFLICT, name,
           "sequence " + name + " was created by someone else during the clone",
@@ -392,46 +393,79 @@ public class CloneService {
       sequenceCreated = key;
     }
 
-    private void verify(ClonePlan.Step step) throws BackupException, SQLException {
+    private void verify(ClonePlan.Step step) throws BackupException, IOException, SQLException {
+      // First, because an index is rebuilt from the values that Phoenix reads by the definition
+      for (BackupObject object : backupFullName2Object.values()) {
+        definitionComparator.compare(object.ref(), cells, nameMapper.getCloneObjName(object.ref()));
+      }
       TableVerifier verifier = new TableVerifier(connection, fsConf);
       VerifyReport verifyReport =
-        verifier.verify(SchemaUtil.getEscapedFullTableName(step.getTarget()));
-      PTable table = PhoenixRuntime.getTableNoCache(connection, step.getTarget());
-      if (!BackupPreconditions.hasTtl(table)) {
-        verifyReport.requireEqualCounts();
-      }
-      // the backup's indexes were all ACTIVE: one that isn't, or is gone, was changed during the
-      // clone
-      verifyReport.requireAllIndexes();
-      verifyReport.requireIndexes(plannedIndexes);
-      verifyReport.warnings().forEach(w -> LOG.warn("Clone {}: {}", operationId, w));
+        verifier.verifyCopy(SchemaUtil.getEscapedFullTableName(step.getTarget()));
+      PTable table = TableLookup.requireNoCache(connection, step.getTarget());
+      // the backup's indexes were all ACTIVE: one that is gone was dropped during the clone
+      verifyReport.addRequiredIndexes(plannedIndexes);
       if (!verifyReport.passed()) {
-        List<VerifyReport.IndexResult> results = new ArrayList<>();
-        for (VerifyReport.IndexResult indexResult : verifyReport.getIndexes()) {
-          if (indexResult.passed() || PTable.IndexType.LOCAL.name().equals(indexResult.getType())) {
-            results.add(indexResult);
-            continue;
-          }
-          PTable index = requireIndex(table, indexResult.getIndex());
-          LOG.warn(
-            "Clone {}: index {} doesn't match the table ({} missing, {} invalid, {} extra"
-              + " rows). trying to rebuild them...",
-            operationId, indexResult.getIndex(), indexResult.getMissing(), indexResult.getInvalid(),
-            indexResult.getExtra());
-          verifier.rebuildIndex(table, index);
-          VerifyReport.IndexResult again = verifier.verifyIndex(table, index);
-          again.setRebuilt(true);
-          results.add(again);
-        }
-        verifyReport.setIndexes(results);
+        verifyReport.setIndexes(rebuildWrongIndexes(verifier, table, verifyReport.getIndexes()));
       }
-
       if (!verifyReport.passed()) {
         throw new BackupException(BackupErrorCode.VERIFICATION_FAILED, step.getTarget(),
           "the clone doesn't match the backup: " + String.join("; ", verifyReport.errors()),
           "clone from another backup");
       }
       report = verifyReport;
+      warnings.addAll(verifyReport.warnings());
+      compareCells();
+      warnings.forEach(w -> LOG.warn("Clone {}: {}", operationId, w));
+    }
+
+    /** Rebuilds the global indexes that don't match the table, and checks them again */
+    private List<VerifyReport.IndexResult> rebuildWrongIndexes(TableVerifier verifier, PTable table,
+        List<VerifyReport.IndexResult> indexResults)
+        throws BackupException, IOException {
+      List<VerifyReport.IndexResult> results = new ArrayList<>();
+      for (VerifyReport.IndexResult indexResult : indexResults) {
+        if (indexResult.passed() || indexResult.isLocal()) {
+          results.add(indexResult);
+          continue;
+        }
+        PTable index = requireIndex(table, indexResult.getIndex());
+        LOG.warn("Clone {}: index {} doesn't match the table ({} missing, {} invalid, {} extra"
+                + " rows). trying to rebuild them...", operationId, indexResult.getIndex(),
+            indexResult.getMissing(), indexResult.getInvalid(), indexResult.getExtra());
+        TableName indexTable = TableName.valueOf(index.getPhysicalName().getBytes());
+        tableLock.allowWrites(indexTable);
+        verifier.rebuildIndex(table, index);
+        tableLock.lockTable(indexTable);
+        VerifyReport.IndexResult again = verifier.verifyIndex(table, index);
+        again.setRebuilt(true);
+        results.add(again);
+      }
+      return results;
+    }
+
+    /** Compares each cloned HBase table with its snapshot, except for the rebuilt indexes */
+    private void compareCells() throws BackupException, IOException {
+      Set<String> rebuilt = report.getIndexes().stream().filter(VerifyReport.IndexResult::isRebuilt)
+          .map(VerifyReport.IndexResult::getIndex).collect(Collectors.toSet());
+      for (BackupObject object : backupFullName2Object.values()) {
+        String name = nameMapper.getCloneObjName(object.ref()).getFullName();
+        if (object.isLocalIndex() || rebuilt.contains(name)) {
+          // A local index is in the HBase table of its table
+          continue;
+        }
+        String table = nameMapper.getClonePhysicalName(object.getPhysicalTable());
+        String snapshot = hBaseTableSnapshots.get(table);
+        try {
+          snapshotComparator.checkReadAccess(snapshot);
+        } catch (IOException e) {
+          // HBase itself has cloned the snapshot, so the user may have no access to its files
+          LOG.debug("Clone {}: cannot read snapshot {}", operationId, snapshot, e);
+          warnings.add("the values of " + table + " weren't compared with the backup, because the"
+              + " files of its snapshot can't be read: " + e.getMessage());
+          continue;
+        }
+        snapshotComparator.compare(table, snapshot);
+      }
     }
 
     /** Returns the snapshots it could not delete */
@@ -441,82 +475,133 @@ public class CloneService {
 
     void rollback(BackupException failure) throws BackupException {
       List<String> notRemoved = new ArrayList<>();
-      // keep the cloned HBase tables if they may be someone else's, or the clone's table uses them
-      boolean keepHBaseTables = targetAlreadyExists;
+      if (dropTableOnRollback && isReplaced(TableName.valueOf(targetDataPhysical))) {
+        // someone dropped the clone and created another table with its name
+        // or the clone was already open
+        dropTableOnRollback = false;
+        targetAlreadyExists = true;
+      }
       if (dropTableOnRollback) {
-        try (Statement stmt = connection.createStatement()) {
-          stmt.execute(
+        dropCloneTable(notRemoved);
+      }
+      // keep the cloned HBase tables if they may be someone else or the clone table uses them
+      boolean keepHBaseTables = targetAlreadyExists || !notRemoved.isEmpty();
+      if (!keepHBaseTables && isCloneNameTaken()) {
+        targetAlreadyExists = true;
+        keepHBaseTables = true;
+      }
+      deleteHBaseTables(keepHBaseTables, notRemoved);
+      dropSequence(notRemoved);
+      deleteImportedSnapshots().forEach(snapshot -> notRemoved.add("snapshot " + snapshot));
+
+      if (!notRemoved.isEmpty()) {
+        String nextStep = targetAlreadyExists
+                          ?
+                          "the clone may already be open, or someone created an object with its name. Check the"
+                              + " tables left before removing them (operation " + operationId
+                              + " in the log)"
+                          : "remove them manually (operation " + operationId
+                              + " in the log), then clone again";
+        throw leftObjectsAfterRollback(failure, targetTable, notRemoved, nextStep);
+      }
+      LOG.info("Clone {}: rollback completed", operationId);
+    }
+
+    private void dropCloneTable(List<String> notRemoved) {
+      try (Statement stmt = connection.createStatement()) {
+        stmt.execute(
             "DROP TABLE IF EXISTS " + SchemaUtil.getEscapedFullTableName(targetTable) + " CASCADE");
-        } catch (SQLException e) {
+      } catch (SQLException e) {
+        // Phoenix removes the definition first. If only the rest failed, the HBase tables are
+        // deleted later
+        if (isInPhoenix(targetTable)) {
           LOG.warn("Clone {}: rollback cannot drop {}", operationId, targetTable, e);
           notRemoved.add("table " + targetTable);
-          keepHBaseTables = true;
         }
       }
-      if (!keepHBaseTables) {
-        // someone may have created an object with a clone name before the clone did: Phoenix then
-        // uses the cloned HBase table for it
-        List<String> taken = namesTakenByOthers(connection,
-          nameMapper.backupObjName2CloneObjName().values(), createdObjects.values());
-        if (!taken.isEmpty()) {
-          LOG.warn(
-            "Clone {}: {} created by someone else during the clone, the HBase tables are kept",
-            operationId, taken);
-          keepHBaseTables = true;
-          targetAlreadyExists = true;
-        }
+    }
+
+    /**
+     * Someone may have created an object with a clone name before the clone did. Phoenix then uses
+     * the cloned HBase table for it.
+     */
+    private boolean isCloneNameTaken() {
+      List<String> taken =
+          namesTakenByOthers(connection, nameMapper.backupObjName2CloneObjName().values(),
+              createdObjects.values());
+      if (taken.isEmpty()) {
+        return false;
       }
+      LOG.warn("Clone {}: {} created by someone else during the clone, the HBase tables are kept",
+          operationId, taken);
+      return true;
+    }
+
+    private void deleteHBaseTables(boolean keep, List<String> notRemoved) {
       for (int i = clonedHBaseTables.size() - 1; i >= 0; i--) {
         TableName table = clonedHBaseTables.get(i);
         try {
-          if (admin.tableExists(table)) {
-            if (keepHBaseTables) {
-              notRemoved.add("HBase table " + table);
-            } else {
-              if (admin.isTableEnabled(table)) {
-                admin.disableTable(table);
-              }
-              admin.deleteTable(table);
-            }
+          if (!admin.tableExists(table)) {
+            continue;
           }
+          if (keep) {
+            // it may be in use by the table of someone else
+            tableLock.unlockTable(table);
+            notRemoved.add("HBase table " + table);
+            continue;
+          }
+          if (admin.isTableEnabled(table)) {
+            admin.disableTable(table);
+          }
+          admin.deleteTable(table);
         } catch (IOException e) {
           LOG.warn("Clone {}: rollback cannot delete HBase table {}", operationId, table, e);
           notRemoved.add("HBase table " + table);
         }
       }
-      if (sequenceCreated != null) {
-        String seqName = SchemaUtil.getTableName(sequenceCreated.getSchemaName(),
-          sequenceCreated.getSequenceName());
-        try {
-          connection.getQueryServices().dropSequence(sequenceCreated.getTenantId(),
-            sequenceCreated.getSchemaName(), sequenceCreated.getSequenceName(),
-            HConstants.LATEST_TIMESTAMP);
-        } catch (SequenceNotFoundException e) {
-          // DROP TABLE already dropped it
-        } catch (SQLException e) {
-          LOG.warn("Clone {}: rollback cannot drop sequence {}", operationId, seqName, e);
-          notRemoved.add("sequence " + seqName);
-        }
+    }
+
+    private void dropSequence(List<String> notRemoved) {
+      if (sequenceCreated == null) {
+        return;
       }
-      for (String snapshot : importedSnapshots) {
-        try {
-          admin.deleteSnapshot(snapshot);
-        } catch (SnapshotDoesNotExistException e) {
-          // the import failed before the snapshot was complete
-        } catch (IOException e) {
-          LOG.warn("Clone {}: rollback cannot delete snapshot {}", operationId, snapshot, e);
-          notRemoved.add("snapshot " + snapshot);
-        }
+      String name = LocalIndexSequence.nameOf(sequenceCreated);
+      if (isInPhoenix(targetTable)) {
+        // Without the sequence, a new local index of the table would get the ID of an existing one
+        LOG.info("Clone {}: {} stays, so its sequence {} is kept", operationId, targetTable, name);
+        return;
       }
-      if (!notRemoved.isEmpty()) {
-        String nextStep = targetAlreadyExists
-          ? "an object with the clone's name was created during the clone and may use the HBase"
-            + " tables left: check them before removing them (operation " + operationId
-            + " in the log)"
-          : "remove them manually (operation " + operationId + " in the log), then clone again";
-        throw leftObjectsAfterRollback(failure, targetTable, notRemoved, nextStep);
+      try {
+        // DROP TABLE may have dropped it already
+        localIndexSequence.drop(sequenceCreated);
+      } catch (SQLException e) {
+        LOG.warn("Clone {}: rollback cannot drop sequence {}", operationId, name, e);
+        notRemoved.add("sequence " + name);
       }
-      LOG.info("Clone {}: rollback completed", operationId);
+    }
+
+    /** All steps are done. After this the clone may have rows of users */
+    void allowWrites() throws IOException {
+      tableLock.unlockTables(hBaseTableSnapshots.keySet(), targetDataPhysical);
+    }
+
+    /** The table hasn't the mark of this clone, so it can have rows of users */
+    private boolean isReplaced(TableName table) {
+      try {
+        return admin.tableExists(table) && !tableLock.isLocked(table);
+      } catch (IOException e) {
+        LOG.warn("Clone {}: cannot check whose table {} is, keeping it", operationId, table, e);
+        return true;
+      }
+    }
+
+    private boolean isInPhoenix(String table) {
+      try {
+        return TableLookup.lookupNoCache(connection, table) != null;
+      } catch (SQLException e) {
+        LOG.warn("Clone {}: cannot check whether {} exists", operationId, table, e);
+        return true;
+      }
     }
 
     private BackupObject toCloneObject(BackupObject backupObject, ObjectRef cloneObjName) {
@@ -526,7 +611,7 @@ public class CloneService {
       o.setName(cloneObjName.getName());
       o.setType(backupObject.getType());
       o.setIndexType(backupObject.getIndexType());
-      o.setPhysicalTable(PTable.IndexType.LOCAL.name().equals(backupObject.getIndexType())
+      o.setPhysicalTable(backupObject.isLocalIndex()
         ? targetDataPhysical
         : nameMapper.getClonePhysicalName(backupObject.getPhysicalTable()));
       return o;
@@ -547,7 +632,7 @@ public class CloneService {
       }
       List<Mutation> rows;
       try {
-        rows = CatalogRowRewriter.rewrite(cellsOf(cells, obj.ref()), nameMapper);
+        rows = CatalogRowRewriter.rewrite(CatalogRows.cellsOf(cells, obj.ref()), nameMapper);
       } catch (IllegalArgumentException e) {
         throw new BackupException(
           BackupErrorCode.BACKUP_CORRUPT, obj.ref().getFullName(), "the backed-up catalog rows of "
@@ -567,11 +652,6 @@ public class CloneService {
     }
   }
 
-  static boolean snapshotExists(Admin admin, String name) throws IOException {
-    return admin.listSnapshots(Pattern.compile(Pattern.quote(name))).stream()
-      .anyMatch(snapshot -> snapshot.getName().equals(name));
-  }
-
   static List<String> plannedIndexes(Manifest manifest, NameMapper nameMapper) {
     return manifest.getObjects().stream()
       .filter(obj -> obj.getType() == ObjectKind.INDEX
@@ -587,10 +667,9 @@ public class CloneService {
         continue;
       }
       try {
-        PhoenixRuntime.getTableNoCache(connection, name.getFullName());
-        taken.add(name.getFullName());
-      } catch (TableNotFoundException e) {
-        // nobody has it
+        if (TableLookup.lookupNoCache(connection, name.getFullName()) != null) {
+          taken.add(name.getFullName());
+        }
       } catch (SQLException e) {
         LOG.warn("Cannot check whether {} exists", name.getFullName(), e);
         taken.add(name.getFullName());
@@ -601,48 +680,15 @@ public class CloneService {
 
   private static BackupException missingIndexLink(NameMapper nameMapper, BackupObject index) {
     return new BackupException(BackupErrorCode.BACKUP_CORRUPT, index.ref().getFullName(),
-      "the backup rows of " + nameMapper.getBackupTable().getFullName()
-        + " have no link to index " + index.ref().getFullName(),
+      "the backup rows of " + nameMapper.getBackupTable().getFullName() + " have no link to index "
+        + index.ref().getFullName(),
       "clone from another backup");
-  }
-
-  private static List<Cell> cellsOf(List<Cell> cells, ObjectRef ref) {
-    byte[] start = ref.catalogKey();
-    byte[] end = ByteUtil.concat(start, OBJECT_RANGE_END);
-    List<Cell> result = new ArrayList<>();
-    for (Cell cell : cells) {
-      byte[] row = CellUtil.cloneRow(cell);
-      if (Bytes.compareTo(row, start) >= 0 && Bytes.compareTo(row, end) < 0) {
-        result.add(cell);
-      }
-    }
-    return result;
   }
 
   private static PTable requireIndex(PTable table, String name) {
     return table.getIndexes().stream().filter(index -> index.getName().getString().equals(name))
       .findFirst()
       .orElseThrow(() -> new IllegalStateException(table.getName() + " has no index " + name));
-  }
-
-  private static Manifest readManifest(FileSystem fs, BackupLayout layout)
-    throws IOException, BackupException {
-    if (!fs.exists(layout.manifest())) {
-      throw new BackupException(BackupErrorCode.BACKUP_NOT_FOUND, layout.backupDir().getName(),
-        "no backup manifest at " + layout.manifest(),
-        "check the backup root and ID: backup directory without manifest means that backup was "
-          + "not completed successfully");
-    }
-    return ManifestIO.read(fs, layout.manifest());
-  }
-
-  private static BackupException failure(Exception e, ClonePlan.Step step) {
-    if (e instanceof BackupException) {
-      return (BackupException) e;
-    }
-    return new BackupException(BackupErrorCode.INTERNAL, step == null ? null : step.getTarget(),
-      "clone step " + step + " failed: " + e.getMessage(),
-      "see the log for the cause. clone was rolled back, try clone again", e);
   }
 
   private static void validate(CloneRequest request) throws BackupException {
@@ -652,11 +698,30 @@ public class CloneService {
     if (StringUtils.isEmpty(request.getBackupId())) {
       throw usageError("no backup ID given", "give the ID of the backup to clone from");
     }
-    try {
-      new BackupLayout(new Path(request.getBackupRootDir()), request.getBackupId());
-    } catch (IllegalArgumentException e) {
-      throw usageError(e.getMessage(), "give a backup ID as 'list' shows it");
+    BackupIds.validateBackupId(request.getBackupId());
+  }
+
+  static BackupException cloneSnapshotError(ClonePlan.Step step, IOException e) {
+    if (e instanceof DoNotRetryIOException) {
+      // HBase refused the request
+      return failure(e, step);
     }
+    // For example a timeout: the rollback may run before HBase has created the table
+    String table = "HBase table " + step.getTarget();
+    return new BackupException(BackupErrorCode.INTERNAL, step.getTarget(),
+        "HBase didn't confirm the clone of a snapshot and can still create " + table + ": "
+            + e.getMessage(),
+        "wait a few minutes and run the clone with --dry-run. If it reports " + table
+            + ", delete it in the HBase shell. Then clone again", e);
+  }
+
+  private static BackupException failure(Throwable e, ClonePlan.Step step) {
+    if (e instanceof BackupException) {
+      return (BackupException) e;
+    }
+    return new BackupException(BackupErrorCode.INTERNAL, step == null ? null : step.getTarget(),
+        "clone step " + step + " failed: " + BackupException.messageOf(e),
+        "see the log for the cause. clone was rolled back, try clone again", e);
   }
 
   private static BackupException usageError(String message, String nextStep) {

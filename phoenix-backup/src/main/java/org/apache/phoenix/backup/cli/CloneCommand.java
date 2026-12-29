@@ -22,6 +22,7 @@ import java.util.Map;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.phoenix.backup.error.BackupErrorCode;
 import org.apache.phoenix.backup.error.BackupException;
+import org.apache.phoenix.backup.model.ObjectRef;
 import org.apache.phoenix.backup.restore.CloneRequest;
 import org.apache.phoenix.backup.restore.CloneResult;
 import org.apache.phoenix.backup.restore.CloneService;
@@ -78,33 +79,28 @@ class CloneCommand extends BaseCommand {
       closeQuietly(connection);
     }
 
+    String source = ObjectRef.normalizeFullName(request.getSourceTable());
+    String target = ObjectRef.normalizeFullName(request.getTargetTable());
+
     Map<String, Object> json = new LinkedHashMap<>();
     json.put("backupId", request.getBackupId());
-    json.put("table", request.getSourceTable());
-    json.put("target", request.getTargetTable());
+    json.put("table", source);
+    json.put("target", target);
     json.put("dryRun", request.isDryRun());
     json.put("plan", result.getPlan().getSteps());
 
     if (request.isDryRun()) {
-      out.result(json,
-        "Dry run: plan to clone " + request.getSourceTable() + " from backup "
-          + request.getBackupId() + " as " + request.getTargetTable() + ":\n"
-          + result.getPlan().print().trim());
+      out.result(json, "Dry run: plan to clone " + source + " from backup " + request.getBackupId()
+        + " as " + target + ":\n" + result.getPlan().print().trim());
       return 0;
     }
 
     Map<String, String> created = result.getCreatedObjects();
-    // the table comes first, its name as Phoenix normalized it
-    String target =
-      created.isEmpty() ? request.getTargetTable() : created.values().iterator().next();
 
     for (Map.Entry<String, String> e : created.entrySet()) {
       out.progress("Created " + e.getValue() + " from " + e.getKey());
     }
-    for (String warning : result.getWarnings()) {
-      out.progress("Warning: " + warning);
-    }
-    json.put("target", target);
+    printWarnings(result.getWarnings(), out);
     json.put("objects", result.getCreatedObjects());
     json.put("warnings", result.getWarnings());
     json.put("verification", result.getReport());

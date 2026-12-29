@@ -21,10 +21,8 @@ import static org.apache.phoenix.jdbc.PhoenixDatabaseMetaData.DATA_TABLE_NAME_BY
 import static org.apache.phoenix.jdbc.PhoenixDatabaseMetaData.LINK_TYPE_BYTES;
 import static org.apache.phoenix.jdbc.PhoenixDatabaseMetaData.TABLE_FAMILY_BYTES;
 import static org.apache.phoenix.jdbc.PhoenixDatabaseMetaData.TABLE_TYPE_BYTES;
-import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.*;
 import static org.junit.Assert.assertFalse;
-import static org.junit.Assert.assertSame;
-import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
@@ -47,8 +45,11 @@ import org.apache.hadoop.hbase.KeyValue;
 import org.apache.hadoop.hbase.TableName;
 import org.apache.hadoop.hbase.client.Admin;
 import org.apache.hadoop.hbase.client.SnapshotDescription;
+import org.apache.hadoop.hbase.exceptions.TimeoutIOException;
+import org.apache.hadoop.hbase.snapshot.SnapshotDoesNotExistException;
 import org.apache.hadoop.hbase.util.Bytes;
 import org.apache.hadoop.security.AccessControlException;
+import org.apache.phoenix.backup.backup.SnapshotManager;
 import org.apache.phoenix.backup.error.BackupErrorCode;
 import org.apache.phoenix.backup.error.BackupException;
 import org.apache.phoenix.backup.model.BackupObject;
@@ -110,6 +111,12 @@ public class CloneServiceTest {
     assertTrue(e.getMessage(), e.getMessage().contains("SALES.ORDERS"));
   }
 
+  private static ClonePlan.Step cloneStep() {
+    ClonePlan plan = new ClonePlan();
+    plan.add(ClonePlan.StepKind.CLONE_SNAPSHOT, "SNAPSHOT", "SALES_NEW.T", "clone the snapshot");
+    return plan.getSteps().get(0);
+  }
+
   @Test
   public void testRollbackErrorDoesNotRepeatTheFailureCodeAndNextStep() {
     BackupException failure = new BackupException(BackupErrorCode.INTERNAL, "SALES_NEW.ORDERS",
@@ -138,9 +145,9 @@ public class CloneServiceTest {
         .collect(Collectors.toList());
     });
 
-    assertTrue(CloneService.snapshotExists(admin, "phx_bkp_1_SALES.ORDERS_op-1"));
-    assertFalse(CloneService.snapshotExists(admin, "phx_bkp_1_SALES.ORDERS_op-2"));
-    assertFalse(CloneService.snapshotExists(admin, "phx_bkp_1_SALES.ORDERS_op"));
+    assertNotNull(SnapshotManager.find(admin, "phx_bkp_1_SALES.ORDERS_op-1"));
+    assertNull(SnapshotManager.find(admin, "phx_bkp_1_SALES.ORDERS_op-2"));
+    assertNull(SnapshotManager.find(admin, "phx_bkp_1_SALES.ORDERS_op"));
   }
 
   @Test
@@ -153,7 +160,8 @@ public class CloneServiceTest {
   public void testCloneNamesThatOthersCreatedAreFound() throws Exception {
     PhoenixConnection conn = mock(PhoenixConnection.class);
     when(conn.unwrap(PhoenixConnection.class)).thenReturn(conn);
-    when(conn.getTableNoCache("SALES_NEW.ORDERS")).thenReturn(mock(PTable.class));
+    when(conn.getTableFromServerNoCache(Bytes.toBytes("SALES_NEW"), Bytes.toBytes("ORDERS")))
+      .thenReturn(mock(PTable.class));
     when(conn.getTableNoCache("SALES_NEW.ORDERS_IDX"))
       .thenThrow(new TableNotFoundException("SALES_NEW", "ORDERS_IDX"));
     when(conn.getTableNoCache("SALES_NEW.ORDERS_IDX2")).thenThrow(new SQLException("no cluster"));

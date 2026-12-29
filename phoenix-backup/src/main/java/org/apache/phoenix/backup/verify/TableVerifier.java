@@ -36,6 +36,8 @@ import org.apache.hadoop.hbase.client.Scan;
 import org.apache.hadoop.hbase.client.Table;
 import org.apache.hadoop.hbase.filter.FirstKeyOnlyFilter;
 import org.apache.hadoop.mapreduce.Counters;
+import org.apache.phoenix.backup.backup.BackupPreconditions;
+import org.apache.phoenix.backup.catalog.TableLookup;
 import org.apache.phoenix.backup.error.BackupErrorCode;
 import org.apache.phoenix.backup.error.BackupException;
 import org.apache.phoenix.backup.model.ObjectRef;
@@ -85,17 +87,32 @@ public class TableVerifier {
   }
 
   public VerifyReport verify(String fullTableName) throws BackupException, SQLException {
+    return verify(fullTableName, false);
+  }
+
+  public VerifyReport verifyCopy(String fullTableName) throws BackupException, SQLException {
+    VerifyReport report = verify(fullTableName, true);
+    if (!BackupPreconditions.hasTtl(TableLookup.requireNoCache(connection, report.getTable()))) {
+      report.enable(VerifyReport.Setting.REQUIRE_EQUAL_COUNTS);
+    }
+    report.enable(VerifyReport.Setting.REQUIRE_ALL_INDEXES,
+        VerifyReport.Setting.ALLOW_WRONG_LOCAL_INDEXES);
+    return report;
+  }
+
+  private VerifyReport verify(String fullTableName, boolean isCopy)
+      throws BackupException, SQLException {
     String name = ObjectRef.normalizeFullName(fullTableName);
     PTable pTable;
     try {
-      pTable = connection.getTableNoCache(name);
+      pTable = TableLookup.requireNoCache(connection, name);
     } catch (TableNotFoundException e) {
       throw new BackupException(BackupErrorCode.PRECONDITION_FAILED, name, "table not found",
-        "check the name unquoted names are upper-cased", e);
+          "check the name: unquoted names are upper-cased", e);
     }
     if (pTable.getType() != PTableType.TABLE) {
       throw new BackupException(BackupErrorCode.UNSUPPORTED_OBJECT, name,
-        "is a " + pTable.getType() + ", not a table", "verify the table it belongs to");
+          "is a " + pTable.getType() + ", not a table", "verify the table it belongs to");
     }
     VerifyReport report = new VerifyReport();
     report.setTable(pTable.getName().getString());
@@ -103,7 +120,14 @@ public class TableVerifier {
     String from = from(pTable);
     report.setPhoenixRowCount(count("SELECT /*+ NO_INDEX */ COUNT(*) FROM " + from));
     report.setHbaseRowCount(hbaseRowCount(pTable));
-    report.setSampledRows(sample(from));
+    try {
+      readSample(name, from);
+    } catch (BackupException e) {
+      if (!isCopy) {
+        throw e;
+      }
+      report.addWarning(name + ": " + e.getReason());
+    }
 
     List<PTable> indexes = new ArrayList<>(pTable.getIndexes());
     indexes.sort(Comparator.comparing(i -> i.getName().getString()));
@@ -159,7 +183,7 @@ public class TableVerifier {
     String name = index.getName().getString();
     if (index.getIndexType() == PTable.IndexType.LOCAL) {
       throw new BackupException(BackupErrorCode.UNSUPPORTED_OBJECT, name,
-        "local indexes are not rebuilt here", "run ALTER INDEX ... REBUILD");
+          "local indexes are not rebuilt here", "drop and recreate the index");
     }
     // Disabled, queries don't read the index while it is empty. IndexTool moves a disabled index
     // to BUILDING, maintained on writes but not read, and to ACTIVE once rebuilt
@@ -255,7 +279,8 @@ public class TableVerifier {
         QueryPlan plan = stmt.unwrap(PhoenixStatement.class).optimizeQuery(viaIndex);
         if (!plan.getTableRef().getTable().getName().equals(index.getName())) {
           throw new BackupException(BackupErrorCode.VERIFICATION_FAILED, result.getIndex(),
-            "Phoenix does not use the local index to read the table", "rebuild the index");
+              "Phoenix does not use the local index to read the table",
+              "drop and recreate the index");
         }
       }
       long indexRows = count(viaIndex);
@@ -265,7 +290,8 @@ public class TableVerifier {
       return result;
     } catch (SQLException e) {
       throw new BackupException(BackupErrorCode.VERIFICATION_FAILED, result.getIndex(),
-        "cannot read the table through the local index: " + e.getMessage(), "rebuild the index", e);
+          "cannot read the table through the local index: " + e.getMessage(),
+          "drop and recreate the index", e);
     }
   }
 
@@ -344,19 +370,23 @@ public class TableVerifier {
     return rows;
   }
 
-  private int sample(String from) throws SQLException {
-    int rows = 0;
-    try (Statement stmt = connection.createStatement();
-      ResultSet rs = stmt.executeQuery("SELECT * FROM " + from + " LIMIT " + SAMPLE_ROWS)) {
+  private void readSample(String table, String from) throws SQLException, BackupException {
+    // sanity check that rows can be read with no index read
+    String sql = "SELECT /*+ NO_INDEX */ * FROM " + from + " LIMIT " + SAMPLE_ROWS;
+    try (Statement stmt = connection.createStatement(); ResultSet rs = stmt.executeQuery(sql)) {
       int columns = rs.getMetaData().getColumnCount();
       while (rs.next()) {
         for (int c = 1; c <= columns; c++) {
-          rs.getObject(c);
+          try {
+            rs.getObject(c);
+          } catch (SQLException | RuntimeException e) {
+            throw new BackupException(BackupErrorCode.VERIFICATION_FAILED, table,
+              "cannot read column " + rs.getMetaData().getColumnName(c) + ": " + e.getMessage(),
+              "check that the type of the column matches its data", e);
+          }
         }
-        rows++;
       }
     }
-    return rows;
   }
 
   private long count(String sql) throws SQLException {

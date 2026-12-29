@@ -39,11 +39,38 @@ public class BackupException extends Exception {
     this.nextStep = nextStep;
   }
 
-  public static BackupException permissionDenied(String objectName, String what, Exception cause,
+  public static BackupException conflictError(String objectName, String message, String nextStep) {
+    return new BackupException(BackupErrorCode.CONFLICT, objectName, message, nextStep);
+  }
+
+  public static BackupException corruptError(String objectName, String message) {
+    return corruptError(objectName, message, null);
+  }
+
+  public static BackupException corruptError(String objectName, String message, Throwable cause) {
+    return new BackupException(BackupErrorCode.BACKUP_CORRUPT, objectName, message,
+      "use another backup", cause);
+  }
+
+  public static BackupException preconditionError(String objectName, String message,
+    String nextStep) {
+    return new BackupException(BackupErrorCode.PRECONDITION_FAILED, objectName, message, nextStep);
+  }
+
+  public static BackupException internalError(String objectName, String message, String nextStep,
+    Throwable cause) {
+    return new BackupException(BackupErrorCode.INTERNAL, objectName, message, nextStep, cause);
+  }
+
+  public static BackupException permissionDenied(String objectName, String what, Throwable cause,
     String nextStep) {
     String reason = stripStackTrace(cause.getMessage());
     return new BackupException(BackupErrorCode.PERMISSION_DENIED, objectName,
       reason == null ? what : what + ": " + reason, nextStep, cause);
+  }
+
+  public static String messageOf(Throwable failure) {
+    return failure instanceof Error ? failure.toString() : failure.getMessage();
   }
 
   private static String stripStackTrace(String message) {
